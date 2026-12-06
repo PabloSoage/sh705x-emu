@@ -171,7 +171,7 @@ fn print_scenario_result(res: &runner::ScenarioResult) {
     );
     println!("Pedal Measured (RAM):   {:.1}%", res.pedal_ram_pct);
     println!(
-        "Driver Demand Torque:   {:.1} N·m (Map: 0x09D6EC..7B0)",
+        "Driver Demand Torque:   {:.1} N·m (per-gear maps 0x09D60C..6D0)",
         res.driver_demand_nm
     );
     println!("Delivered Torque:       {:.1} N·m", res.delivered_trq_nm);
