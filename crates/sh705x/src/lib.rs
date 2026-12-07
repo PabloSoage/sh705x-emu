@@ -1134,13 +1134,60 @@ fn obd(o: &EcuOptions, args: &[String]) -> Result<String, String> {
     let mut elm = bridge::elm::Elm327::new();
     elm.echo = false;
     let mut out = String::new();
+    let mut cover: Option<String> = None;
     for a in args {
+        // Bench pseudo-commands between the ELM327 lines: @wait=<ms> lets the ECU run,
+        // @peek=<hex addr> prints a byte, @cover=<file> records the instructions that run
+        // from here on and writes their addresses (hex, one per line) at the end.
+        if let Some(ms) = a.strip_prefix("@wait=") {
+            let ms: u64 = ms.parse().map_err(|_| format!("bad {a}"))?;
+            // The ECU sends frames all the time: wait on virtual time, dropping them.
+            let end = bridge::link::CanLink::now_us(&link) + ms * 1000;
+            loop {
+                let now = bridge::link::CanLink::now_us(&link);
+                if now >= end {
+                    break;
+                }
+                let _ = bridge::link::CanLink::recv(&mut link, end - now);
+            }
+            writeln!(out, "{a}").unwrap();
+            continue;
+        }
+        if let Some(addr) = a.strip_prefix("@peek=") {
+            let addr = u32::from_str_radix(addr.trim_start_matches("0x"), 16)
+                .map_err(|_| format!("bad {a}"))?;
+            writeln!(out, "{a}\n    {:02X}", link.machine.chip.peek(addr)).unwrap();
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("@adc=") {
+            // an analog input changed mid-run, e.g. @adc=14:0 turns the key off
+            let (c, code) = v.split_once(':').ok_or(format!("bad {a}"))?;
+            let c: usize = c.parse().map_err(|_| format!("bad {a}"))?;
+            link.machine.chip.adc.input[c] = code.parse().map_err(|_| format!("bad {a}"))?;
+            writeln!(out, "{a}").unwrap();
+            continue;
+        }
+        if let Some(path) = a.strip_prefix("@cover=") {
+            link.machine.enable_coverage();
+            cover = Some(path.to_string());
+            writeln!(out, "{a}").unwrap();
+            continue;
+        }
         let answer = elm.line(a, &mut link);
         let text = answer
             .trim_end_matches('>')
             .trim_end()
             .replace('\r', "\n    ");
         writeln!(out, "{a}\n    {text}").unwrap();
+    }
+    if let Some(path) = cover {
+        let text: String = link
+            .machine
+            .covered()
+            .iter()
+            .map(|a| format!("{a:06X}\n"))
+            .collect();
+        std::fs::write(&path, text).map_err(|e| format!("{path}: {e}"))?;
     }
     Ok(out)
 }
