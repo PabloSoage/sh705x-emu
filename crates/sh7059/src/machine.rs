@@ -129,7 +129,13 @@ pub struct Machine {
     resume: Option<u32>,
     /// Routines watched without stopping, if any.
     pub probes: Option<Box<Probes>>,
+    /// Code coverage, if set: one bit per halfword of the flash, set when an instruction
+    /// at that address starts executing (see [`Machine::covered`]).
+    pub coverage: Option<Box<[u64]>>,
 }
+
+/// Flash size covered by [`Machine::coverage`].
+pub const COVERAGE_BYTES: u32 = 0x18_0000;
 
 impl Machine {
     /// Powers the chip on: the CPU takes its reset vectors from the flash.
@@ -144,7 +150,30 @@ impl Machine {
             breakpoints: Vec::new(),
             resume: None,
             probes: None,
+            coverage: None,
         }
+    }
+
+    /// Starts recording which flash instructions execute (slows the run like a watch).
+    pub fn enable_coverage(&mut self) {
+        self.coverage = Some(vec![0u64; (COVERAGE_BYTES / 2 / 64) as usize].into_boxed_slice());
+    }
+
+    /// The flash addresses whose instruction has executed since coverage was enabled.
+    pub fn covered(&self) -> Vec<u32> {
+        let Some(bits) = self.coverage.as_deref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (w, &word) in bits.iter().enumerate() {
+            let mut v = word;
+            while v != 0 {
+                let b = v.trailing_zeros();
+                out.push(((w as u32) * 64 + b) * 2);
+                v &= v - 1;
+            }
+        }
+        out
     }
 
     /// One step: take an interrupt if one is pending and acceptable, then execute one
@@ -215,6 +244,12 @@ impl Machine {
                 self.chip.trace_pc = self.cpu.pc;
                 self.chip.instruction = self.cpu.instructions;
             }
+            if let Some(bits) = self.coverage.as_deref_mut()
+                && self.cpu.pc < COVERAGE_BYTES
+            {
+                let h = self.cpu.pc / 2;
+                bits[(h / 64) as usize] |= 1 << (h % 64);
+            }
             self.chip.now = self.cpu.cycles;
             self.cpu.step(&mut self.chip);
         }
@@ -236,7 +271,8 @@ impl Machine {
                 return;
             }
         }
-        let debugging = self.chip.trace.is_some() || self.chip.watch.is_some();
+        let debugging =
+            self.chip.trace.is_some() || self.chip.watch.is_some() || self.coverage.is_some();
         let probing = self.probes.is_some();
         let (entries, mut waiting) = self.probe_state();
         // The entries' span, so most instructions are passed with one comparison.
@@ -456,6 +492,28 @@ mod tests {
         m.chip.watch.as_mut().unwrap().points[0].stop = false;
         assert_eq!(m.run_until(20_000), Stop::Count);
         assert!(m.chip.watch.as_ref().unwrap().hits.iter().all(|h| h.write));
+    }
+
+    #[test]
+    fn coverage_records_the_instructions_that_ran() {
+        let mut m = Machine::new(Sh7059::new(&program()).unwrap(), true);
+        assert!(m.covered().is_empty(), "off by default");
+        m.enable_coverage();
+        m.breakpoints.push(0x2000);
+        assert_eq!(m.run_until(1_000_000), Stop::Breakpoint);
+        let before = m.covered();
+        assert!(!before.contains(&0x2000), "the handler has not run yet");
+        m.run(20_000);
+        let after = m.covered();
+        assert!(
+            after.contains(&0x2000) && after.contains(&0x2006),
+            "the handler ran"
+        );
+        assert!(after.iter().all(|a| a % 2 == 0 && *a < COVERAGE_BYTES));
+        assert!(
+            before.iter().all(|a| after.contains(a)),
+            "bits are only added"
+        );
     }
 
     #[test]
