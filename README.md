@@ -79,7 +79,8 @@ second, which makes it a reference oracle rather than an emulator.
   frame is the one whose absence it reports (U0121); it is sent by default, and `--peers
   car` adds the rest of the car as it sends standing still (not the VIN).
 - **Debugging:** memory watchpoints, PC breakpoints and single stepping in the core,
-  and a disassembler; in the window, a step at a time, a crank tooth or an input edge at
+  RAM bytes held at a value through every firmware write (`Sh7059::ram_hold`), and a
+  disassembler; in the window, a step at a time, a crank tooth or an input edge at
   a time, and slow motion down to a thousandth of real time.
 - **The maps, as the firmware reads them:** every lookup traced without stopping the
   ECU, each map drawn from its own descriptor with where the firmware is on it, where its

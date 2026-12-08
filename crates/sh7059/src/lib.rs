@@ -248,6 +248,10 @@ pub struct Sh7059 {
     pub instruction: u64,
     /// Memory watchpoints, when set.
     pub watch: Option<Box<debug::Watch>>,
+    /// RAM bytes held at a value, for a tool: (address, value). A CPU or DMAC write that
+    /// covers one leaves it at its held value, so the firmware reads what the tool set
+    /// however often it rewrites the variable.
+    pub ram_hold: Vec<(u32, u8)>,
     /// Accesses to unmapped space since power-on: reads return 0, writes are dropped.
     pub unmapped_accesses: u64,
     /// Writes to the flash ROM since power-on, which are dropped. The firmware only
@@ -309,6 +313,7 @@ impl Sh7059 {
             trace_pc: 0,
             instruction: 0,
             watch: None,
+            ram_hold: Vec::new(),
             unmapped_accesses: 0,
             rom_writes: 0,
             now: 0,
@@ -517,7 +522,7 @@ impl Sh7059 {
 
     #[inline(always)]
     fn write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
-        if self.watch.is_none() {
+        if self.watch.is_none() && self.ram_hold.is_empty() {
             let ram = addr.wrapping_sub(RAM_BASE) as usize;
             if ram + N <= RAM_SIZE {
                 self.ram[ram..ram + N].copy_from_slice(&bytes);
@@ -533,7 +538,14 @@ impl Sh7059 {
         }
         match fit(region(addr), N) {
             Region::Rom(_) => self.rom_writes += 1,
-            Region::Ram(o) => self.ram[o..o + N].copy_from_slice(&bytes),
+            Region::Ram(o) => {
+                self.ram[o..o + N].copy_from_slice(&bytes);
+                for &(a, v) in &self.ram_hold {
+                    if a.wrapping_sub(addr) < N as u32 {
+                        self.ram[o + (a - addr) as usize] = v;
+                    }
+                }
+            }
             Region::Io(o) => {
                 if periph_at(addr) == Some(Periph::Atu) {
                     self.atu.resync(self.now, &mut self.io);
@@ -908,6 +920,17 @@ mod tests {
         c.write32(0, 0xFFFF_FFFF);
         assert_eq!(c.read32(0), 0x0000_1000);
         assert_eq!(c.rom_writes, 1);
+    }
+
+    #[test]
+    fn held_ram_bytes_survive_writes() {
+        let mut c = chip();
+        c.ram_hold = vec![(0xFFFF_8001, 0x5A), (0xFFFF_8002, 0xA5)];
+        c.write32(0xFFFF_8000, 0x1122_3344);
+        assert_eq!(c.read32(0xFFFF_8000), 0x115A_A544);
+        c.write8(0xFFFF_8002, 0);
+        c.write8(0xFFFF_8003, 0x99);
+        assert_eq!(c.read32(0xFFFF_8000), 0x115A_A599);
     }
 
     #[test]
