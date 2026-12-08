@@ -339,6 +339,17 @@ ECU. Only the emulator's memory changes; nothing is sent anywhere.
 *Three cells of the boost target raised 10 % while idling (underlined), and a fourth
 chosen for editing.*
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/flash-map-dark.png">
+  <img src="docs/img/flash-map.png" alt="The Astra's 1.5 MiB flash, one row per 64 KiB: code run in the emulator and code not run up to 0x098000, the map descriptors after it, then from 0x0C0000 the calibration scalars, the map axes and the map tables, with the tables that only act behind a closed gate marked apart">
+</picture>
+
+*The Astra's flash as this project has mapped it, one pixel per 64 bytes. The code the
+emulator ran (idle, motorway in 6th, full load, a cold start in town, 190 km/h and an
+after-run with the key off) fills 238 of the 574 KiB of code and constants. The 915 maps
+take 20 KiB of descriptors, 78 KiB of axes and 288 KiB of tables; 19 KiB of those tables
+sit behind a condition that never held in any situation the emulator was put in.*
+
 Names come from three places:
 
 - **With the emulator:** what this project found in the Astra's calibration, used only
