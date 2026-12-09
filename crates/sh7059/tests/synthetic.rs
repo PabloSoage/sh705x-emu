@@ -1,0 +1,304 @@
+//! A synthetic firmware: a small SH-2E program written for this test, so the whole chip
+//! (CPU, vectors, interrupt controller, timers, DMA, A/D) is exercised in CI without a
+//! real dump. Each check writes its result to a byte of RAM (1 = passed); the test reads
+//! them back.
+//!
+//! The program is assembled here, by a few helpers that emit the instruction words, so it
+//! carries no third-party code and no toolchain.
+
+use sh7059::{Machine, Sh7059};
+use std::collections::HashMap;
+
+/// Where the results go: one byte per check, 1 when it passed.
+const RESULTS: u32 = 0xFFFF_A000;
+/// The interrupt counter the CMT handler increments.
+const TICKS: u32 = 0xFFFF_A010;
+/// DMA source and destination buffers.
+const DMA_SRC: u32 = 0xFFFF_A100;
+const DMA_DST: u32 = 0xFFFF_A200;
+/// The checks, by result byte.
+const CHECKS: [&str; 5] = [
+    "reset vectors",
+    "CMT interrupts wake SLEEP",
+    "DMA memory to memory",
+    "A/D single conversion",
+    "done",
+];
+const DONE: u32 = 4;
+
+const MAIN: u32 = 0x1000;
+const CMT_HANDLER: u32 = 0x1800;
+const CMTI0_VECTOR: u32 = 188;
+const STACK: u32 = 0xFFFF_BFA0;
+const AN0_INPUT: u16 = 0x155;
+
+/// A minimal assembler: instruction words from an origin, labels and branch fix-ups.
+struct Asm {
+    org: u32,
+    w: Vec<u16>,
+    labels: HashMap<&'static str, u32>,
+    /// (word index, label, displacement bits: 8 for BT/BF, 12 for BRA)
+    fixups: Vec<(usize, &'static str, u32)>,
+}
+
+impl Asm {
+    fn new(org: u32) -> Self {
+        Self {
+            org,
+            w: Vec::new(),
+            labels: HashMap::new(),
+            fixups: Vec::new(),
+        }
+    }
+    fn pc(&self) -> u32 {
+        self.org + 2 * self.w.len() as u32
+    }
+    fn op(&mut self, w: u16) {
+        self.w.push(w);
+    }
+    fn label(&mut self, l: &'static str) {
+        self.labels.insert(l, self.pc());
+    }
+    /// Rn = v: MOV #imm when it fits, else MOV.L @(disp,PC) with the literal placed right
+    /// after, jumped over.
+    fn li(&mut self, n: u16, v: u32) {
+        if (v as i32) >= -128 && (v as i32) <= 127 {
+            self.op(0xE000 | n << 8 | (v as u8 as u16));
+            return;
+        }
+        let pc = self.pc();
+        let pool = (pc + 6 + 3) & !3;
+        let d = (pool - ((pc & !3) + 4)) / 4;
+        self.op(0xD000 | n << 8 | d as u16);
+        let bra = self.pc();
+        let after = pool + 4;
+        self.op(0xA000 | (((after - (bra + 4)) / 2) as u16 & 0xFFF));
+        self.op(0x0009); // NOP in the delay slot
+        while self.pc() < pool {
+            self.op(0x0009);
+        }
+        self.op((v >> 16) as u16);
+        self.op(v as u16);
+    }
+    fn mov_b_store(&mut self, m: u16, n: u16) {
+        self.op(0x2000 | n << 8 | m << 4); // MOV.B Rm,@Rn
+    }
+    fn mov_w_store(&mut self, m: u16, n: u16) {
+        self.op(0x2001 | n << 8 | m << 4);
+    }
+    fn mov_l_store(&mut self, m: u16, n: u16) {
+        self.op(0x2002 | n << 8 | m << 4);
+    }
+    fn mov_b_load(&mut self, m: u16, n: u16) {
+        self.op(0x6000 | n << 8 | m << 4); // MOV.B @Rm,Rn
+    }
+    fn mov_w_load(&mut self, m: u16, n: u16) {
+        self.op(0x6001 | n << 8 | m << 4);
+    }
+    fn mov_l_load(&mut self, m: u16, n: u16) {
+        self.op(0x6002 | n << 8 | m << 4);
+    }
+    fn cmp_eq(&mut self, m: u16, n: u16) {
+        self.op(0x3000 | n << 8 | m << 4);
+    }
+    fn add_imm(&mut self, n: u16, i: i8) {
+        self.op(0x7000 | n << 8 | (i as u8 as u16));
+    }
+    fn tst_r0(&mut self, i: u8) {
+        self.op(0xC800 | i as u16);
+    }
+    fn and_r0(&mut self, i: u8) {
+        self.op(0xC900 | i as u16);
+    }
+    fn branch(&mut self, base: u16, l: &'static str, bits: u32) {
+        self.fixups.push((self.w.len(), l, bits));
+        self.op(base);
+    }
+    fn bt(&mut self, l: &'static str) {
+        self.branch(0x8900, l, 8);
+    }
+    fn bf(&mut self, l: &'static str) {
+        self.branch(0x8B00, l, 8);
+    }
+    fn bra(&mut self, l: &'static str) {
+        self.branch(0xA000, l, 12);
+        self.op(0x0009);
+    }
+    /// Writes 1 to result byte `k`.
+    fn pass(&mut self, k: u32) {
+        self.li(1, RESULTS + k);
+        self.li(0, 1);
+        self.mov_b_store(0, 1);
+    }
+    fn words(mut self) -> (u32, Vec<u16>) {
+        for (i, l, bits) in std::mem::take(&mut self.fixups) {
+            let at = self.org + 2 * i as u32;
+            let t = self.labels[l];
+            let d = (t as i64 - (at as i64 + 4)) / 2;
+            let mask = (1i64 << bits) - 1;
+            assert!(
+                d >= -(1 << (bits - 1)) && d < (1 << (bits - 1)),
+                "branch to {l} out of range"
+            );
+            self.w[i] |= (d & mask) as u16;
+        }
+        (self.org, self.w)
+    }
+}
+
+fn program() -> Vec<u8> {
+    let mut flash = vec![0xFFu8; sh7059::ROM_SIZE];
+    let put32 = |f: &mut Vec<u8>, a: u32, v: u32| {
+        f[a as usize..a as usize + 4].copy_from_slice(&v.to_be_bytes())
+    };
+    put32(&mut flash, 0, MAIN);
+    put32(&mut flash, 4, STACK);
+    put32(&mut flash, CMTI0_VECTOR * 4, CMT_HANDLER);
+
+    let mut a = Asm::new(MAIN);
+    // 0: the CPU started at the reset vector with the stack from vector 1.
+    a.li(1, STACK);
+    a.op(0x60F3); // MOV R15,R0
+    a.cmp_eq(1, 0);
+    a.bf("no_vectors");
+    a.pass(0);
+    a.label("no_vectors");
+
+    // 1: CMT0 every 100 counts, its interrupt at level 5; SLEEP until three have come.
+    a.li(0, 0);
+    a.op(0x400E); // LDC R0,SR: interrupt mask 0
+    a.li(1, 0xFFFF_ED12); // IPRJ: CMTI0 in bits 11..8
+    a.li(0, 0x0500);
+    a.mov_w_store(0, 1);
+    a.li(1, 0xFFFF_F716); // CMCOR0
+    a.li(0, 100);
+    a.mov_w_store(0, 1);
+    a.li(1, 0xFFFF_F712); // CMCSR0: CMIE, Pφ/8
+    a.li(0, 0x40);
+    a.mov_w_store(0, 1);
+    a.li(1, 0xFFFF_F710); // CMSTR: start channel 0
+    a.li(0, 1);
+    a.mov_w_store(0, 1);
+    a.li(2, TICKS);
+    a.li(3, 3);
+    a.label("sleep");
+    a.op(0x001B); // SLEEP
+    a.mov_l_load(2, 0);
+    a.cmp_eq(3, 0);
+    a.bf("sleep");
+    a.li(1, 0xFFFF_F710); // stop the timer
+    a.li(0, 0);
+    a.mov_w_store(0, 1);
+    a.pass(1);
+
+    // 2: DMA channel 0, auto request, 4 longwords from DMA_SRC to DMA_DST.
+    a.li(1, DMA_SRC);
+    for k in 0..4u32 {
+        a.li(0, 0x1234_5600 + k);
+        a.mov_l_store(0, 1);
+        a.add_imm(1, 4);
+    }
+    a.li(1, 0xFFFF_ECC0); // SAR0
+    a.li(0, DMA_SRC);
+    a.mov_l_store(0, 1);
+    a.li(1, 0xFFFF_ECC4); // DAR0
+    a.li(0, DMA_DST);
+    a.mov_l_store(0, 1);
+    a.li(1, 0xFFFF_ECC8); // DMATCR0
+    a.li(0, 4);
+    a.mov_l_store(0, 1);
+    a.li(1, 0xFFFF_ECCC); // CHCR0: auto request, both addresses incremented, longwords, DE
+    a.li(0, 0x001F_1121);
+    a.mov_l_store(0, 1);
+    a.li(1, 0xFFFF_ECB0); // DMAOR: DME
+    a.li(0, 1);
+    a.mov_w_store(0, 1);
+    a.li(1, 0xFFFF_ECCC);
+    a.label("dma_wait");
+    a.mov_l_load(1, 0);
+    a.tst_r0(2); // TE
+    a.bt("dma_wait");
+    a.li(1, DMA_DST + 12);
+    a.mov_l_load(1, 0);
+    a.li(2, 0x1234_5603);
+    a.cmp_eq(2, 0);
+    a.bf("no_dma");
+    a.li(1, DMA_DST);
+    a.mov_l_load(1, 0);
+    a.li(2, 0x1234_5600);
+    a.cmp_eq(2, 0);
+    a.bf("no_dma");
+    a.pass(2);
+    a.label("no_dma");
+
+    // 3: A/D0, single mode, AN0: start, wait for ADF, check ADDR0.
+    a.li(1, 0xFFFF_F818); // ADCSR0: single, AN0
+    a.li(0, 0);
+    a.mov_b_store(0, 1);
+    a.li(1, 0xFFFF_F819); // ADCR0: ADST
+    a.li(0, 0x20);
+    a.mov_b_store(0, 1);
+    a.li(1, 0xFFFF_F818);
+    a.label("ad_wait");
+    a.mov_b_load(1, 0);
+    a.tst_r0(0x80); // ADF
+    a.bt("ad_wait");
+    a.li(1, 0xFFFF_F800); // ADDR0
+    a.mov_w_load(1, 0);
+    a.li(2, ((AN0_INPUT as u32) << 6) as u16 as i16 as i32 as u32);
+    a.cmp_eq(2, 0);
+    a.bf("no_ad");
+    a.pass(3);
+    a.label("no_ad");
+
+    a.pass(DONE);
+    a.label("end");
+    a.bra("end");
+    let (org, words) = a.words();
+    for (i, w) in words.iter().enumerate() {
+        let at = (org + 2 * i as u32) as usize;
+        flash[at..at + 2].copy_from_slice(&w.to_be_bytes());
+    }
+
+    // The CMT0 handler: clear CMF (read, then write it 0), count, return.
+    let mut h = Asm::new(CMT_HANDLER);
+    h.op(0x2F06); // MOV.L R0,@-R15
+    h.op(0x2F16); // MOV.L R1,@-R15
+    h.li(1, 0xFFFF_F712);
+    h.mov_w_load(1, 0);
+    h.and_r0(0x7F); // CMF = 0
+    h.mov_w_store(0, 1);
+    h.li(1, TICKS);
+    h.mov_l_load(1, 0);
+    h.add_imm(0, 1);
+    h.mov_l_store(0, 1);
+    h.op(0x61F6); // MOV.L @R15+,R1
+    h.op(0x60F6); // MOV.L @R15+,R0
+    h.op(0x002B); // RTE
+    h.op(0x0009);
+    let (org, words) = h.words();
+    for (i, w) in words.iter().enumerate() {
+        let at = (org + 2 * i as u32) as usize;
+        flash[at..at + 2].copy_from_slice(&w.to_be_bytes());
+    }
+    flash
+}
+
+#[test]
+fn the_synthetic_firmware_passes_every_check() {
+    let mut chip = Sh7059::new(&program()).unwrap();
+    chip.adc.input[0] = AN0_INPUT;
+    let mut m = Machine::new(chip, true);
+    m.run(2_000_000);
+    let failed: Vec<&str> = CHECKS
+        .iter()
+        .enumerate()
+        .filter(|&(k, _)| m.chip.peek(RESULTS + k as u32) != 1)
+        .map(|(_, c)| *c)
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "failed: {failed:?}; ticks {}",
+        m.chip.peek(TICKS + 3)
+    );
+}
