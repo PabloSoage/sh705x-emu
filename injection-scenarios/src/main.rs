@@ -5,10 +5,12 @@
 //! at an image you own. Not built into the released binaries; build it yourself (see
 //! README.md).
 
+mod accel;
 mod dyno;
 mod grid;
 mod runner;
 
+use accel::{read_pedal, run_accel, AccelOptions};
 use dyno::{run_dyno, DynoOptions};
 use grid::{run_grid, GridOptions};
 use runner::{run_scenario, ScenarioOptions};
@@ -23,6 +25,11 @@ Usage:
   injection-scenarios scenario [--flash <path>] [--rpm <rpm>] [--pedal <%>] [--gear <1-6>] [--millis <ms>]
   injection-scenarios grid     [--flash <path>] [--compare <path>] [--gear <1-6>]
   injection-scenarios dyno     [--flash <path>] [--compare <path>] [--gear <1-6>] [--start <rpm>] [--end <rpm>]
+  injection-scenarios accel    [--flash <path>] --gear <1-6> --rpm <start rpm> --pedal-csv <t,pedal.csv> [--warm <s>]
+
+accel plays a pedal against time (CSV with a header, t in s and pedal travel in %) with
+the engine free in gear: its speed comes from the firmware's net torque and the car's load,
+and it prints t,pedal,rpm,kmh,torque,fuel,pedal_ram every 100 ms after --warm (4 s held at the start).
 
 --flash defaults to ./flash.bin; supply a flash image of a chip you own.
 
@@ -154,6 +161,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let table = run_dyno(&opts)?;
             println!("{table}");
+        }
+        "accel" => {
+            let mut o = AccelOptions {
+                flash: "flash.bin".into(),
+                gear: 4,
+                rpm: 1500.0,
+                pedal: Vec::new(),
+                warm_s: 4.0,
+            };
+            let mut i = 2;
+            while i < args.len() {
+                let v = args.get(i + 1).cloned().unwrap_or_default();
+                match args[i].as_str() {
+                    "--flash" => o.flash = v,
+                    "--gear" => o.gear = v.parse().map_err(|_| format!("bad --gear '{v}'"))?,
+                    "--rpm" => o.rpm = v.parse().map_err(|_| format!("bad --rpm '{v}'"))?,
+                    "--warm" => o.warm_s = v.parse().map_err(|_| format!("bad --warm '{v}'"))?,
+                    "--pedal-csv" => {
+                        o.pedal = read_pedal(
+                            &std::fs::read_to_string(&v).map_err(|e| format!("{v}: {e}"))?,
+                        )?
+                    }
+                    other => return Err(format!("unknown accel option {other}").into()),
+                }
+                i += 2;
+            }
+            if o.pedal.is_empty() {
+                return Err("accel needs --pedal-csv".into());
+            }
+            print!("{}", run_accel(&o)?);
         }
         _ => {
             print_usage();

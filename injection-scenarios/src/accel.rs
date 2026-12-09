@@ -1,0 +1,168 @@
+//! A recorded pedal against time with the engine free in gear: the engine speed comes from
+//! the firmware's net torque and the car's load ([`engine::vehicle::Vehicle`]), not from a
+//! set point. For checking an acceleration against a recording of the car.
+
+use crate::runner::addrs_for;
+use engine::bus::{Road, RollingWheels};
+use engine::crank::Crank;
+use engine::plants::{f32_at, Plants, Wiring, ASTRA};
+use engine::sensors::{input, maf_hz, pedal_sensors, Sensors, MAF_KEY};
+use engine::vehicle::Vehicle;
+use engine::wheel::Wheels;
+use sh7059::{Machine, Sh7059};
+use std::fmt::Write as _;
+
+/// The ignition input, AN14, and the code that reads as on.
+const IGNITION: (usize, u16) = (14, 600);
+
+/// Options of `accel`.
+pub struct AccelOptions {
+    /// Flash image.
+    pub flash: String,
+    /// Gear, 1..=6.
+    pub gear: u8,
+    /// Engine speed at the start, rpm.
+    pub rpm: f64,
+    /// The pedal: (s from the start, % of travel), times rising.
+    pub pedal: Vec<(f64, f64)>,
+    /// ECU time held at the starting speed and pedal before the run, s: the firmware boots
+    /// and its loops settle.
+    pub warm_s: f64,
+}
+
+/// The pedal at `t`, linear between the samples, held past the ends.
+fn pedal_at(p: &[(f64, f64)], t: f64) -> f64 {
+    let k = p.partition_point(|&(x, _)| x <= t);
+    if k == 0 {
+        return p[0].1;
+    }
+    if k == p.len() {
+        return p[k - 1].1;
+    }
+    let ((t0, v0), (t1, v1)) = (p[k - 1], p[k]);
+    v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+}
+
+/// Reads `t,pedal` rows (a header line first).
+pub fn read_pedal(text: &str) -> Result<Vec<(f64, f64)>, String> {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (n, line) in text.lines().skip(1).enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut f = line.split(',').map(str::trim);
+        let parse = |v: Option<&str>| v.and_then(|v| v.parse::<f64>().ok());
+        let (Some(t), Some(p)) = (parse(f.next()), parse(f.next())) else {
+            return Err(format!("pedal row {}: wants t,pedal", n + 1));
+        };
+        if out.last().is_some_and(|&(t0, _)| t <= t0) {
+            return Err(format!("pedal row {}: t does not rise", n + 1));
+        }
+        out.push((t, p.clamp(0.0, 100.0)));
+    }
+    if out.is_empty() {
+        return Err("no pedal rows".into());
+    }
+    Ok(out)
+}
+
+/// Runs the pedal and returns CSV rows every 100 ms of the run:
+/// `t,pedal,rpm,kmh,torque,fuel,pedal_ram`
+/// (the firmware's net torque, N·m, fuel per stroke, mm³, and the pedal it reads, %).
+pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
+    let bytes = std::fs::read(&o.flash).map_err(|e| format!("{}: {e}", o.flash))?;
+    let addrs = addrs_for(&bytes)?;
+    let mut chip = Sh7059::new(&bytes).map_err(|e| format!("{}: {e}", o.flash))?;
+    board::wire_status(&mut chip);
+    chip.adc.input[IGNITION.0] = IGNITION.1;
+    for (c, v) in Sensors::idle().codes() {
+        chip.adc.input[c] = v;
+    }
+    let (p1, p2) = (
+        input("pedal1").ok_or("no pedal1")?,
+        input("pedal2").ok_or("no pedal2")?,
+    );
+    let set_pedal = |m: &mut Machine, travel: f64| {
+        let (s1, s2) = pedal_sensors(travel);
+        m.chip.adc.input[p1.channel] = p1.code(s1);
+        m.chip.adc.input[p2.channel] = p2.code(s2);
+    };
+
+    let mut pins = sh7059::pins::Merge::default();
+    pins.0.push(Box::new(Wheels::new(o.rpm, 0)));
+    pins.0.push(Box::new(sh7059::pins::SquareWave::new(
+        sh7059::pins::Pin::Ti0(2),
+        MAF_KEY,
+        maf_hz(o.rpm / 1000.0 * 20.0),
+        engine::wheel::CYCLES_PER_S,
+        0,
+    )));
+    chip.set_stimulus(Box::new(pins));
+    let vehicle = Vehicle::astra(o.gear);
+    let road = Road::default();
+    road.set(vehicle.kmh_at(o.rpm));
+    chip.set_can_source(Box::new(RollingWheels::new(road.clone())));
+
+    let mut m = Machine::new(chip, true);
+    let wiring = Wiring {
+        torque_at: Some(addrs.net_trq),
+        quantity_at: Some(addrs.fuel_requested),
+        rail_asked_at: Some(addrs.rail_pressure_desired),
+        ..ASTRA
+    };
+    let mut plants = Plants::new(wiring, o.rpm, Some(Crank::new(o.rpm)), 100.0, 30.0);
+    plants.vehicle = Some(vehicle);
+    plants.road = Some(road);
+    plants.held = true;
+
+    let ms = |s: f64| (s * 1000.0).round() as u64;
+    let warm = ms(o.warm_s);
+    let run = ms(o.pedal[o.pedal.len() - 1].0);
+    let mut out = String::from("t,pedal,rpm,kmh,torque,fuel,pedal_ram\n");
+    let mut last: Option<f64> = None;
+    for k in 0..warm + run + 1 {
+        let t = k as f64 / 1000.0 - o.warm_s;
+        let p = pedal_at(&o.pedal, t.max(0.0));
+        if last.is_none_or(|l| (p - l).abs() > 0.05) {
+            set_pedal(&mut m, p);
+            last = Some(p);
+        }
+        if k == warm {
+            plants.held = false;
+        }
+        m.run(1000 * bridge::link::CYCLES_PER_US);
+        m.chip.hcan.ch[0].outbox.clear();
+        let st = plants.step(&mut m, 0.001);
+        if k >= warm && (k - warm) % 100 == 0 {
+            writeln!(
+                out,
+                "{:.1},{:.1},{:.0},{:.2},{:.1},{:.2},{:.1}",
+                t,
+                p,
+                st.rpm,
+                st.kmh,
+                f32_at(&m, addrs.net_trq),
+                f32_at(&m, addrs.fuel_requested),
+                f32_at(&m, addrs.pedal_position_ram)
+            )
+            .unwrap();
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pedal_is_linear_between_samples_and_held_at_the_ends() {
+        let p = read_pedal("t,pedal\n0,10\n1,30\n3,30\n").unwrap();
+        assert_eq!(pedal_at(&p, -1.0), 10.0);
+        assert_eq!(pedal_at(&p, 0.5), 20.0);
+        assert_eq!(pedal_at(&p, 2.0), 30.0);
+        assert_eq!(pedal_at(&p, 9.0), 30.0);
+        assert!(read_pedal("t,pedal\n1,5\n1,6\n").is_err());
+        assert!(read_pedal("t,pedal\n").is_err());
+    }
+}
