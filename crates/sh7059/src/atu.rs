@@ -58,10 +58,11 @@
 //! ICR0D on a channel 10 compare match, the interval interrupts of channel 0 (ITVRR),
 //! the noise canceler of channel 10, other clocks for channel 1 than AGCKM, OCR1 and
 //! channel 1's second counter TCNT1B, the compares of channel 2A, one-shot pulses
-//! started by channel 1 or by the GRs of channel 2 (TCNR, TRGMDR), the termination of
-//! one-shot pulses by compare matches (OTR), channels 9 and 11, the PWM mode of
-//! channels 3 to 5 (TMDR), the complementary PWM mode of channel 6 (PMDR), and the timing
-//! of flag setting within one count.
+//! started by channel 1 or by the GRs of channel 2 (TCNR, TRGMDR), channels 9 and 11,
+//! the PWM mode of channels 3 to 5 (TMDR), the complementary PWM mode of channel 6
+//! (PMDR), and the timing of flag setting within one count. The Astra's firmware needs
+//! none of channels 9 and 11 or of those modes: it only clears their status registers at
+//! start-up, and leaves TMDR at 0 (an I/O trace of 60 M instructions from power-on).
 //!
 //! The registers live in the chip's register storage; this module keeps only what moves
 //! with time (the counters) and acts on the storage at events and writes.
