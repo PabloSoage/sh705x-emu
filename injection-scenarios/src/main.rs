@@ -26,6 +26,7 @@ Usage:
   injection-scenarios grid     [--flash <path>] [--compare <path>] [--gear <1-6>]
   injection-scenarios dyno     [--flash <path>] [--compare <path>] [--gear <1-6>] [--start <rpm>] [--end <rpm>]
   injection-scenarios accel    [--flash <path>] --gear <1-6> --rpm <start rpm> --pedal-csv <t,pedal.csv> [--warm <s>]
+                               [--mass <kg>] [--crr <c>] [--cda <m2>]
 
 accel plays a pedal against time (CSV with a header, t in s and pedal travel in %) with
 the engine free in gear: its speed comes from the firmware's net torque and the car's load,
@@ -169,6 +170,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rpm: 1500.0,
                 pedal: Vec::new(),
                 warm_s: 4.0,
+                mass_kg: None,
+                c_rr: None,
+                cd_a: None,
             };
             let mut i = 2;
             while i < args.len() {
@@ -178,6 +182,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "--gear" => o.gear = v.parse().map_err(|_| format!("bad --gear '{v}'"))?,
                     "--rpm" => o.rpm = v.parse().map_err(|_| format!("bad --rpm '{v}'"))?,
                     "--warm" => o.warm_s = v.parse().map_err(|_| format!("bad --warm '{v}'"))?,
+                    "--mass" => {
+                        o.mass_kg = Some(v.parse().map_err(|_| format!("bad --mass '{v}'"))?)
+                    }
+                    "--crr" => o.c_rr = Some(v.parse().map_err(|_| format!("bad --crr '{v}'"))?),
+                    "--cda" => o.cd_a = Some(v.parse().map_err(|_| format!("bad --cda '{v}'"))?),
                     "--pedal-csv" => {
                         o.pedal = read_pedal(
                             &std::fs::read_to_string(&v).map_err(|e| format!("{v}: {e}"))?,

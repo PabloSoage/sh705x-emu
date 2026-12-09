@@ -28,6 +28,11 @@ pub struct AccelOptions {
     /// ECU time held at the starting speed and pedal before the run, s: the firmware boots
     /// and its loops settle.
     pub warm_s: f64,
+    /// The car's load, over [`Vehicle::astra`]'s: mass (kg), rolling resistance and drag
+    /// area (m²), where given.
+    pub mass_kg: Option<f64>,
+    pub c_rr: Option<f64>,
+    pub cd_a: Option<f64>,
 }
 
 /// The pedal at `t`, linear between the samples, held past the ends.
@@ -98,7 +103,10 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
         0,
     )));
     chip.set_stimulus(Box::new(pins));
-    let vehicle = Vehicle::astra(o.gear);
+    let mut vehicle = Vehicle::astra(o.gear);
+    vehicle.mass_kg = o.mass_kg.unwrap_or(vehicle.mass_kg);
+    vehicle.c_rr = o.c_rr.unwrap_or(vehicle.c_rr);
+    vehicle.cd_a = o.cd_a.unwrap_or(vehicle.cd_a);
     let road = Road::default();
     road.set(vehicle.kmh_at(o.rpm));
     chip.set_can_source(Box::new(RollingWheels::new(road.clone())));
