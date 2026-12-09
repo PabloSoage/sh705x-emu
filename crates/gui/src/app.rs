@@ -406,6 +406,7 @@ impl App {
                     }
                     crate::mapview::Action::Name(p) => self.send(Cmd::NameVariables(p)),
                     crate::mapview::Action::Labels(l) => self.send(Cmd::LabelMaps(l)),
+                    crate::mapview::Action::A2l(a) => self.send(Cmd::ImportA2l(a)),
                     crate::mapview::Action::BreakTest(i) => {
                         self.send(Cmd::BreakOnTest(i));
                         if i.is_some() {

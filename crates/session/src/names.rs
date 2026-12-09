@@ -231,10 +231,195 @@ pub fn read_labels(text: &str) -> BTreeMap<u32, Name> {
     out
 }
 
+/// What an ASAP2 file (`.a2l`) names, by address: RAM variables (`MEASUREMENT`, at their
+/// `ECU_ADDRESS`) and calibration data (`CHARACTERISTIC`: where a map's or a curve's cells
+/// are, or a single value). A map is found by the firmware's descriptor, not by where its
+/// cells are, so [`crate::Session::import_a2l`] matches the two through the flash's maps.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct A2l {
+    /// RAM variables, by address.
+    pub vars: BTreeMap<u32, Name>,
+    /// Calibration data, by the address of its cells (or of the value).
+    pub data: BTreeMap<u32, Name>,
+}
+
+/// Whether `text` looks like an ASAP2 file.
+pub fn is_a2l(text: &str) -> bool {
+    text.contains("ASAP2_VERSION") || text.contains("/begin PROJECT")
+}
+
+/// The tokens of an ASAP2 file: words and quoted strings (quotes dropped, `\"` and `""`
+/// kept as a quote), with `/* */` and `//` comments left out.
+fn a2l_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '/' if it.peek() == Some(&'*') => {
+                it.next();
+                let mut prev = ' ';
+                for c in it.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+            }
+            '/' if it.peek() == Some(&'/') => {
+                for c in it.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '"' => {
+                let mut s = String::new();
+                while let Some(c) = it.next() {
+                    match c {
+                        '\\' => {
+                            if let Some(n) = it.next() {
+                                s.push(n);
+                            }
+                        }
+                        '"' if it.peek() == Some(&'"') => {
+                            it.next();
+                            s.push('"');
+                        }
+                        '"' => break,
+                        _ => s.push(c),
+                    }
+                }
+                out.push(s);
+            }
+            c if c.is_whitespace() => {}
+            c => {
+                let mut s = String::from(c);
+                while let Some(&n) = it.peek() {
+                    if n.is_whitespace() || n == '"' {
+                        break;
+                    }
+                    s.push(n);
+                    it.next();
+                }
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn a2l_number(s: &str) -> Option<u32> {
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    }
+}
+
+/// Reads the variables and calibration data an ASAP2 file names. The unit of each comes
+/// from its `COMPU_METHOD`; a description, when there is one, follows the name. Blocks it
+/// cannot read are skipped.
+pub fn read_a2l(text: &str) -> A2l {
+    let t = a2l_tokens(text);
+    // units of the conversions: COMPU_METHOD name "desc" kind "format" "unit"
+    let mut units: BTreeMap<&str, &str> = BTreeMap::new();
+    for i in 0..t.len() {
+        if t[i] == "/begin"
+            && t.get(i + 1).map(String::as_str) == Some("COMPU_METHOD")
+            && let (Some(n), Some(u)) = (t.get(i + 2), t.get(i + 6))
+        {
+            units.insert(n, u);
+        }
+    }
+    let name = |n: &str, desc: &str, conv: &str| {
+        let text = if desc.is_empty() {
+            n.to_string()
+        } else {
+            format!("{n} · {desc}")
+        };
+        let unit = units.get(conv).copied().filter(|u| *u != "-").unwrap_or("");
+        Name::new(&text, unit, How::Label)
+    };
+    let mut out = A2l::default();
+    let mut i = 0;
+    while i + 1 < t.len() {
+        if t[i] != "/begin" {
+            i += 1;
+            continue;
+        }
+        let kind = t[i + 1].as_str();
+        // the block's own tokens, up to its /end (nested blocks included)
+        let (start, mut depth, mut j) = (i + 2, 1, i + 2);
+        while j < t.len() && depth > 0 {
+            match t[j].as_str() {
+                "/begin" => depth += 1,
+                "/end" => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        let b = &t[start..j.saturating_sub(1).max(start)];
+        match kind {
+            // MEASUREMENT name "desc" datatype conversion resolution accuracy lower upper ...
+            "MEASUREMENT" if b.len() >= 4 => {
+                if let Some(a) = b
+                    .iter()
+                    .position(|w| w == "ECU_ADDRESS")
+                    .and_then(|k| b.get(k + 1))
+                    .and_then(|s| a2l_number(s))
+                {
+                    out.vars
+                        .entry(a)
+                        .or_insert_with(|| name(&b[0], &b[1], &b[3]));
+                }
+                i = j;
+                continue;
+            }
+            // CHARACTERISTIC name "desc" type address deposit maxdiff conversion lower upper
+            "CHARACTERISTIC" if b.len() >= 7 => {
+                if let Some(a) = a2l_number(&b[3]) {
+                    out.data
+                        .entry(a)
+                        .or_insert_with(|| name(&b[0], &b[1], &b[6]));
+                }
+                i = j;
+                continue;
+            }
+            _ => {}
+        }
+        i += 2; // a container (PROJECT, MODULE...): read what is inside it
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use engine::software::KNOWN;
+
+    #[test]
+    fn an_a2l_names_variables_and_calibration_data() {
+        let text = r#"ASAP2_VERSION 1 51
+/begin PROJECT P "" /begin MODULE M ""
+  /begin COMPU_METHOD CM_rpm "" LINEAR "%6.3" "rpm" COEFFS_LINEAR 1 0 /end COMPU_METHOD
+  /* a comment with /begin MEASUREMENT inside */
+  /begin MEASUREMENT v_rpm "Engine speed" FLOAT32_IEEE CM_rpm 0 0 0 8000
+    ECU_ADDRESS 0xFFFEB7E4 /end MEASUREMENT
+  /begin CHARACTERISTIC Rail_Map "" MAP 0x0C2B4C RL 0 CM_rpm 0 100
+    /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY CM_rpm 8 0 100 /end AXIS_DESCR
+  /end CHARACTERISTIC
+  /begin CHARACTERISTIC K "say ""hi""" VALUE 0x0C003D RL 0 CM_x 0 255 /end CHARACTERISTIC
+/end MODULE /end PROJECT"#;
+        assert!(is_a2l(text));
+        let a = read_a2l(text);
+        let rpm = &a.vars[&0xFFFE_B7E4];
+        assert_eq!(
+            (rpm.text.as_str(), rpm.unit.as_str()),
+            ("v_rpm · Engine speed", "rpm")
+        );
+        assert_eq!(a.vars.len(), 1, "the commented block is not read");
+        assert_eq!(a.data[&0x0C_2B4C].text, "Rail_Map");
+        assert_eq!(a.data[&0x0C_003D].text, "K · say \"hi\"");
+    }
 
     #[test]
     fn a_profile_reads_as_opendash_writes_it() {

@@ -286,6 +286,37 @@ impl Session {
         }
     }
 
+    /// Adds what an ASAP2 file names to the maps traced, after the names already there: its
+    /// variables by address, and its maps by descriptor, found through the cells' address in
+    /// the flash's own catalogue ([`maps::catalog`]). Returns (variables, maps) named; a
+    /// `CHARACTERISTIC` that is no map's cells (a single value) is not shown here.
+    pub fn import_a2l(&mut self, a2l: &names::A2l) -> (usize, usize) {
+        let flash: Vec<u8> = (0..sh7059::ROM_SIZE as u32)
+            .map(|a| self.m.chip.peek(a))
+            .collect();
+        let by_cells: std::collections::BTreeMap<u32, u32> = maps::catalog(&flash)
+            .iter()
+            .map(|f| (f.map.z_at, f.map.desc))
+            .collect();
+        let mut n = names::Names {
+            vars: a2l.vars.clone(),
+            ..Default::default()
+        };
+        for (a, name) in &a2l.data {
+            if let Some(&d) = by_cells.get(a) {
+                n.maps.entry(d).or_insert_with(|| name.clone());
+            }
+        }
+        let counts = (n.vars.len(), n.maps.len());
+        if let Some(t) = &self.maps {
+            t.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .names
+                .merge(n);
+        }
+        counts
+    }
+
     /// The masters being traced.
     pub fn masters(&self) -> Masters {
         self.maps.as_ref().map_or_else(Masters::default, |t| {

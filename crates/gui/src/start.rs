@@ -26,7 +26,7 @@ pub struct Start {
     window: Option<f64>,
     /// The map shown (its descriptor).
     map: Option<u32>,
-    /// A file of map labels.
+    /// A file of map labels, or an ASAP2 file (.a2l).
     labels: Option<String>,
     /// A flash to compare the maps with.
     compare: Option<String>,
@@ -111,8 +111,12 @@ impl Start {
             app.view.nearest_window(ms);
         }
         if let Some(l) = labels {
-            let l = session::names::read_labels(&String::from_utf8_lossy(&l));
-            app.send(Cmd::LabelMaps(l));
+            let t = String::from_utf8_lossy(&l);
+            if session::names::is_a2l(&t) {
+                app.send(Cmd::ImportA2l(session::names::read_a2l(&t)));
+            } else {
+                app.send(Cmd::LabelMaps(session::names::read_labels(&t)));
+            }
         }
         if let Some(flash) = other {
             let path = std::path::Path::new(self.compare.as_deref().unwrap_or_default());

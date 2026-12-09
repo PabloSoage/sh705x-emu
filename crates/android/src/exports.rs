@@ -402,7 +402,14 @@ pub extern "system" fn Java_com_varuna_sh705x_Native_labelMaps<'l>(
     text: JString<'l>,
 ) -> jint {
     env.with_env(|env| -> jni::errors::Result<jint> {
-        let l = read_labels(&text.try_to_string(env)?);
+        let t = text.try_to_string(env)?;
+        if session::names::is_a2l(&t) {
+            let a = session::names::read_a2l(&t);
+            let n = (a.vars.len() + a.data.len()) as jint;
+            send(Order::ImportA2l(a));
+            return Ok(n);
+        }
+        let l = read_labels(&t);
         let n = l.len() as jint;
         send(Order::LabelMaps(l));
         Ok(n)

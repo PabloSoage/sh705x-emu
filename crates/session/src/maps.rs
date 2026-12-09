@@ -910,6 +910,30 @@ mod tests {
 
 #[cfg(test)]
 mod cost {
+    /// An A2L of the flash names its maps through the catalogue: `SH705X_FLASH` and
+    /// `SH705X_A2L` set (`cargo test -p session --release -- --ignored a2l_names`).
+    #[test]
+    #[ignore]
+    fn a2l_names_the_flash_maps() {
+        let (Ok(f), Ok(a)) = (std::env::var("SH705X_FLASH"), std::env::var("SH705X_A2L")) else {
+            return;
+        };
+        let flash = std::fs::read(f).unwrap();
+        let a2l = crate::names::read_a2l(&std::fs::read_to_string(a).unwrap());
+        let cat = super::catalog(&flash);
+        let named = cat
+            .iter()
+            .filter(|m| a2l.data.contains_key(&m.map.z_at))
+            .count();
+        eprintln!(
+            "A2L: {} variables, {} calibration entries; {named} of {} catalogued maps named",
+            a2l.vars.len(),
+            a2l.data.len(),
+            cat.len()
+        );
+        assert!(named > 0);
+    }
+
     #[test]
     #[ignore]
     fn probe_cost() {

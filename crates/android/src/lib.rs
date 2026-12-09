@@ -52,6 +52,8 @@ pub enum Order {
     NameVariables(Option<Profile>),
     /// Map labels, by descriptor.
     LabelMaps(BTreeMap<u32, Name>),
+    /// What an ASAP2 file names: variables by address, maps by their cells.
+    ImportA2l(session::names::A2l),
     /// Stop at the next test of this fault code (its index), or no longer.
     BreakOnTest(Option<u16>),
     /// Ask the ECU for its confirmed and pending codes.
@@ -309,6 +311,9 @@ fn run(
                     (pace_cycle, pace_wall) = (ecu.m.cpu.cycles, Instant::now());
                 }
                 Order::LabelMaps(l) => ecu.label_maps(l),
+                Order::ImportA2l(a) => {
+                    ecu.import_a2l(&a);
+                }
                 Order::BreakOnTest(i) => ecu.break_on_test(i),
                 Order::ReadCodes => {
                     ecu.read_codes();

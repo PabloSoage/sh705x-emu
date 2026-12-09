@@ -67,6 +67,8 @@ pub enum Cmd {
     NameVariables(Option<session::names::Profile>),
     /// Map labels, by descriptor.
     LabelMaps(std::collections::BTreeMap<u32, session::names::Name>),
+    /// What an ASAP2 file names: variables by address, maps by their cells.
+    ImportA2l(session::names::A2l),
     /// Stop at the next test of this fault code (its index), or no longer.
     BreakOnTest(Option<u16>),
     /// Ask the ECU for its confirmed and pending codes.
@@ -223,6 +225,9 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
                     (pace_cycle, pace_wall) = (ecu.m.cpu.cycles, Instant::now());
                 }
                 Cmd::LabelMaps(l) => ecu.label_maps(l),
+                Cmd::ImportA2l(a) => {
+                    ecu.import_a2l(&a);
+                }
                 Cmd::BreakOnTest(i) => ecu.break_on_test(i),
                 Cmd::ReadCodes => {
                     ecu.read_codes();

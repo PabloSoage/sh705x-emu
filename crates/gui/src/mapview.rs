@@ -243,6 +243,8 @@ pub enum Action {
     Name(Option<Profile>),
     /// Map labels to add, by descriptor.
     Labels(BTreeMap<u32, Name>),
+    /// What an ASAP2 file names.
+    A2l(session::names::A2l),
     /// Stop at the next test of this fault code, or no longer.
     BreakTest(Option<u16>),
     /// Ask the ECU for its codes.
@@ -915,12 +917,28 @@ fn names_row(ui: &mut egui::Ui, trace: &MapTrace, v: &mut MapView, actions: &mut
             }
         }
         if ui
-            .button("Read map labels…")
-            .on_hover_text("Labels by descriptor, in the transferred-tags format")
+            .button("Read map labels or A2L…")
+            .on_hover_text(
+                "Labels by descriptor, in the transferred-tags format, or an ASAP2 file (.a2l): \
+                 its maps by where their cells are, its RAM variables by address",
+            )
             .clicked()
-            && let Some(path) = rfd::FileDialog::new().set_title("Map labels").pick_file()
+            && let Some(path) = rfd::FileDialog::new()
+                .set_title("Map labels or A2L")
+                .add_filter("A2L or labels", &["a2l", "A2L", "txt"])
+                .add_filter("Any", &["*"])
+                .pick_file()
         {
             match std::fs::read_to_string(&path) {
+                Ok(t) if session::names::is_a2l(&t) => {
+                    let a = session::names::read_a2l(&t);
+                    v.note = Some(format!(
+                        "A2L: {} variables, {} calibration entries read",
+                        a.vars.len(),
+                        a.data.len()
+                    ));
+                    actions.push(Action::A2l(a));
+                }
                 Ok(t) => {
                     let l = read_labels(&t);
                     v.note = Some(format!("{} labels read", l.len()));

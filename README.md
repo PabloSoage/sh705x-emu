@@ -228,7 +228,7 @@ and it can be told what to run and show, to come back to the same scene: `--plan
 `torque` idles it with the plants around it, `--slow-at <ms>` runs flat out to that ECU time
 and `--speed 0.01` goes on slowed down from there; `--show engine,maps,scope` opens those
 windows side by side, `--charts egr,air` and `--window <ms>` choose what the engine view
-draws, `--map <descriptor>` the map, `--labels <file>` names maps and `--compare <flash>`
+draws, `--map <descriptor>` the map, `--labels <file>` names maps (map labels or an ASAP2 `.a2l`) and `--compare <flash>`
 reads a second image. `--drive <drive.csv>` puts a recorded drive on the inputs, moment by
 moment (engine speed, road speed as the wheels' frames on the bus, pedal, temperatures),
 and draws what the car did beside what the firmware does with it; the columns are in
@@ -358,7 +358,10 @@ Names come from three places:
 - **From your own files, at run time:** "Read an opendash profile…" takes a parameter
   profile (opendash's `profiles.txt`); the emulated ECU is asked for each identifier in
   three engine states, and the variable that holds the answer every time takes its name.
-  "Read map labels…" takes labels by descriptor. Neither is kept with the emulator: such
+  "Read map labels or A2L…" takes labels by descriptor, or an ASAP2 file (`.a2l`): its
+  `MEASUREMENT`s name the RAM variables by address, with the unit of their conversion,
+  and its `CHARACTERISTIC`s name the maps whose cells sit at their address (the flash's
+  own catalogue gives the descriptor). Neither is kept with the emulator: such
   catalogues are often someone else's data, and stay on your disk.
 
 The same window has the calibration's fault codes, on the Astra's: the 202 codes as the
