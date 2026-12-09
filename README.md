@@ -598,7 +598,8 @@ to it, so the tests that need one skip themselves there, and the job summary say
 locally with the dumps before pushing. What CI does run on the whole chip is a synthetic
 firmware (`crates/sh7059/tests/synthetic.rs`): a small SH-2E program assembled by the test
 itself, which boots from its vectors, takes CMT interrupts through the INTC to wake from
-SLEEP, copies memory by DMA and reads an A/D conversion, and leaves a result byte for each.
+SLEEP, copies memory by DMA, reads an A/D conversion and sends a CAN frame from an HCAN
+mailbox, and leaves a result byte for each (the frame is checked on the bus too).
 Breaking any of those peripherals in the emulator makes it fail. A tag `v*` builds the Windows programs, checks that they need no Visual C++
 runtime (`.cargo/config.toml` links it in) and puts them on a draft release
 (`.github/workflows/release.yml`), where the signed Android APKs are added by hand.

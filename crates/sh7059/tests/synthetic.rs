@@ -17,14 +17,18 @@ const TICKS: u32 = 0xFFFF_A010;
 const DMA_SRC: u32 = 0xFFFF_A100;
 const DMA_DST: u32 = 0xFFFF_A200;
 /// The checks, by result byte.
-const CHECKS: [&str; 5] = [
+const CHECKS: [&str; 6] = [
     "reset vectors",
     "CMT interrupts wake SLEEP",
     "DMA memory to memory",
     "A/D single conversion",
+    "HCAN0 transmits a mailbox",
     "done",
 ];
-const DONE: u32 = 4;
+const DONE: u32 = 5;
+/// The frame the program sends on HCAN0: an OBD request for the engine speed.
+const CAN_ID: u32 = 0x7E0;
+const CAN_DATA: [u8; 3] = [0x02, 0x01, 0x0C];
 
 const MAIN: u32 = 0x1000;
 const CMT_HANDLER: u32 = 0x1800;
@@ -251,6 +255,35 @@ fn program() -> Vec<u8> {
     a.pass(3);
     a.label("no_ad");
 
+    // 4: HCAN0 out of reset, mailbox 1 with a standard frame, TXPR, wait for TXACK.
+    a.li(1, 0xFFFF_D000); // MCR0: clear the reset request
+    a.li(0, 0);
+    a.mov_w_store(0, 1);
+    a.li(1, 0xFFFF_D120); // mailbox 1 control 0: standard ID in bits 14..4
+    a.li(0, CAN_ID << 4);
+    a.mov_w_store(0, 1);
+    a.li(1, 0xFFFF_D122); // control 1: no extended ID bits
+    a.li(0, 0);
+    a.mov_w_store(0, 1);
+    a.li(1, 0xFFFF_D124); // MBC = 000 (transmit), DLC
+    a.li(0, CAN_DATA.len() as u32);
+    a.mov_w_store(0, 1);
+    a.li(1, 0xFFFF_D128); // data bytes 0..3
+    a.li(
+        0,
+        u32::from_be_bytes([CAN_DATA[0], CAN_DATA[1], CAN_DATA[2], 0]),
+    );
+    a.mov_l_store(0, 1);
+    a.li(1, 0xFFFF_D020); // TXPR1:TXPR0, mailbox 1
+    a.li(0, 2);
+    a.mov_l_store(0, 1);
+    a.li(1, 0xFFFF_D030); // TXACK
+    a.label("can_wait");
+    a.mov_l_load(1, 0);
+    a.tst_r0(2);
+    a.bt("can_wait");
+    a.pass(4);
+
     a.pass(DONE);
     a.label("end");
     a.bra("end");
@@ -301,4 +334,10 @@ fn the_synthetic_firmware_passes_every_check() {
         "failed: {failed:?}; ticks {}",
         m.chip.peek(TICKS + 3)
     );
+    // The frame went out on the bus as the mailbox held it.
+    let sent: Vec<_> = m.chip.hcan.ch[0].outbox.iter().map(|&(_, f)| f).collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let f = sent[0];
+    assert_eq!((f.id, f.extended, f.remote), (CAN_ID, false, false));
+    assert_eq!(&f.data[..f.dlc as usize], &CAN_DATA);
 }
