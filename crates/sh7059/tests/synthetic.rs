@@ -1,5 +1,6 @@
 //! A synthetic firmware: a small SH-2E program written for this test, so the whole chip
-//! (CPU, vectors, interrupt controller, timers, DMA, A/D, CAN, SCI, ATU-II captures) is exercised in CI without a
+//! (CPU, vectors, interrupt controller, timers, DMA, A/D, CAN, SCI, ATU-II captures on
+//! channels 0 and 3) is exercised in CI without a
 //! real dump. Each check writes its result to a byte of RAM (1 = passed); the test reads
 //! them back.
 //!
@@ -17,7 +18,7 @@ const TICKS: u32 = 0xFFFF_A010;
 const DMA_SRC: u32 = 0xFFFF_A100;
 const DMA_DST: u32 = 0xFFFF_A200;
 /// The checks, by result byte.
-const CHECKS: [&str; 8] = [
+const CHECKS: [&str; 9] = [
     "reset vectors",
     "CMT interrupts wake SLEEP",
     "DMA memory to memory",
@@ -25,9 +26,10 @@ const CHECKS: [&str; 8] = [
     "HCAN0 transmits a mailbox",
     "SCI3 synchronous exchange",
     "ATU-II TI0A input captures",
+    "ATU-II TIO3A captures into GR3A",
     "done",
 ];
-const DONE: u32 = 7;
+const DONE: u32 = 8;
 /// The frame the program sends on HCAN0: an OBD request for the engine speed.
 const CAN_ID: u32 = 0x7E0;
 const CAN_DATA: [u8; 3] = [0x02, 0x01, 0x0C];
@@ -44,6 +46,9 @@ const SCI_RX: u8 = 0x5A;
 /// capture them `CAPTURE_GAP / 4` counts apart.
 const EDGE0: u64 = 1_000_000;
 const CAPTURE_GAP: u64 = 40_000;
+/// The two rising edges on TIO3A, the same gap apart: TCNT3 at Pφ must capture them into
+/// GR3A `CAPTURE_GAP / 4` counts apart too.
+const EDGE3: u64 = 1_100_000;
 
 /// A minimal assembler: instruction words from an origin, labels and branch fix-ups.
 struct Asm {
@@ -110,6 +115,9 @@ impl Asm {
     }
     fn mov_l_load(&mut self, m: u16, n: u16) {
         self.op(0x6002 | n << 8 | m << 4);
+    }
+    fn extu_w(&mut self, m: u16, n: u16) {
+        self.op(0x600D | n << 8 | m << 4); // EXTU.W Rm,Rn
     }
     fn sub(&mut self, m: u16, n: u16) {
         self.op(0x3008 | n << 8 | m << 4); // SUB Rm,Rn: Rn -= Rm
@@ -357,6 +365,40 @@ fn program() -> Vec<u8> {
     a.pass(6);
     a.label("no_capture");
 
+    // 7: ATU-II channel 3: TCNT3 at Pφ, GR3A an input capture of TIO3A's rising edges.
+    a.li(1, 0xFFFF_F4AC); // TCR3: φ'
+    a.li(0, 0);
+    a.mov_b_store(0, 1);
+    a.li(1, 0xFFFF_F4AB); // TIOR3A: IO3A = 100, capture on the rising edge
+    a.li(0, 0x04);
+    a.mov_b_store(0, 1);
+    a.li(1, 0xFFFF_F401); // TSTR1: STR0 and STR3
+    a.li(0, 0x11);
+    a.mov_b_store(0, 1);
+    a.li(1, 0xFFFF_F480); // TSR3
+    a.li(3, 0xFFFF_F4A2); // GR3A
+    a.label("imf_wait1");
+    a.mov_w_load(1, 0);
+    a.tst_r0(1); // IMF3A
+    a.bt("imf_wait1");
+    a.mov_w_load(3, 4);
+    a.extu_w(4, 4);
+    a.and_r0(0xFE); // clear IMF3A
+    a.mov_w_store(0, 1);
+    a.label("imf_wait2");
+    a.mov_w_load(1, 0);
+    a.tst_r0(1);
+    a.bt("imf_wait2");
+    a.mov_w_load(3, 5);
+    a.extu_w(5, 5);
+    a.sub(4, 5);
+    a.extu_w(5, 5); // TCNT3 is 16 bits: the difference modulo 2^16
+    a.li(2, (CAPTURE_GAP / 4) as u32);
+    a.cmp_eq(2, 5);
+    a.bf("no_gr_capture");
+    a.pass(7);
+    a.label("no_gr_capture");
+
     a.pass(DONE);
     a.label("end");
     a.bra("end");
@@ -395,13 +437,20 @@ fn the_synthetic_firmware_passes_every_check() {
     let mut chip = Sh7059::new(&program()).unwrap();
     chip.adc.input[0] = AN0_INPUT;
     chip.sci.ch[3].peer = Box::new(sh7059::sci::Fixed(SCI_RX));
-    let edge = |at| sh7059::pins::Edge {
+    let edge = |at, pin| sh7059::pins::Edge {
         at,
-        pin: sh7059::pins::Pin::Ti0(0),
+        pin,
         high: true,
     };
+    let (ti0a, tio3a) = (sh7059::pins::Pin::Ti0(0), sh7059::pins::Pin::Tio(3, 0));
     chip.set_stimulus(Box::new(sh7059::pins::Script(
-        [edge(EDGE0), edge(EDGE0 + CAPTURE_GAP)].into(),
+        [
+            edge(EDGE0, ti0a),
+            edge(EDGE0 + CAPTURE_GAP, ti0a),
+            edge(EDGE3, tio3a),
+            edge(EDGE3 + CAPTURE_GAP, tio3a),
+        ]
+        .into(),
     )));
     let mut m = Machine::new(chip, true);
     m.run(3_000_000);
@@ -423,5 +472,5 @@ fn the_synthetic_firmware_passes_every_check() {
     assert_eq!((f.id, f.extended, f.remote), (CAN_ID, false, false));
     assert_eq!(&f.data[..f.dlc as usize], &CAN_DATA);
     assert_eq!(m.chip.sci.ch[3].sent, [SCI_TX]);
-    assert_eq!(m.chip.atu.captures, 2);
+    assert_eq!(m.chip.atu.captures, 4);
 }

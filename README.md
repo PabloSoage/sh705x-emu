@@ -31,7 +31,7 @@ running.*
 |---|---|---|
 | 0 | Boot in Ghidra's p-code emulator: find where the firmware waits on hardware | done |
 | 1 | SH-2E core (integer and FPU) and memory map, in Rust | done |
-| 2 | Interrupt controller and on-chip peripherals (ATU-II, CMT, WDT, DMAC, SCI, A/D, HCAN) | done for what this firmware uses: INTC, CMT, DMAC, SCI, A/D, HCAN-II, and the ATU-II's input captures, tooth channel, one-shot pulses and PWM outputs. The WDT is not modelled: the firmware leaves it stopped at boot |
+| 2 | Interrupt controller and on-chip peripherals (ATU-II, CMT, WDT, DMAC, SCI, A/D, HCAN) | done for what this firmware uses: INTC, CMT, DMAC, SCI, A/D, HCAN-II, and the ATU-II's input captures (channel 0, and the general registers of channels 3 to 5), tooth channel, one-shot pulses and PWM outputs. The WDT is not modelled: the firmware leaves it stopped at boot |
 | 3 | The Denso board: EEPROM, external chips, pin-to-sensor map | done for what the firmware checks: the four EEPROMs (their order checked), the status chips that watch the output stages, the injector driver on SCI0, the fault lines; 25 of the 32 analog inputs named |
 | 4 | Diagnostics over the emulated CAN bus | done: OBD and GMLAN through an ELM327 on TCP and an emulated Scanmatik SM3 |
 | 5 | Simulated engine | done up to injection: crank and cam wheels, sensors in physical units, the car's other nodes on the bus, plants for the SCV, EGR, fresh air and turbocharger, and the crankshaft on the firmware's torque. Injection stays off: the immobilizer's other side is not emulated, by choice |
@@ -75,6 +75,11 @@ second, which makes it a reference oracle rather than an emulator.
   boost 180 kPa) into the code that makes the ECU report it. The boost sensor is
   ratiometric to one of the two 5 V references, which the firmware checks. The MAF is
   a frequency on TI0C. The defaults are the car's own values at warm idle.
+- **A PWM input on TIO3A:** the firmware captures GR3A on both edges of TIO3A and reads
+  the pin on PA4 in the interrupt to tell high from low, adding up each. `--tio3a
+  100:25` puts a 100 Hz, 25 % signal there, and the firmware computes 25 % from it
+  (75 % at 75 %, checked by `crates/sh705x/tests/pwm_input.rs` against a dump). Which
+  of the car's signals comes in there is not known yet.
 - **Other nodes on the bus:** of the 20 identifiers the firmware listens to, the ABS
   frame is the one whose absence it reports (U0121); it is sent by default, and `--peers
   car` adds the rest of the car as it sends standing still (not the VIN).
@@ -599,8 +604,8 @@ locally with the dumps before pushing. What CI does run on the whole chip is a s
 firmware (`crates/sh7059/tests/synthetic.rs`): a small SH-2E program assembled by the test
 itself, which boots from its vectors, takes CMT interrupts through the INTC to wake from
 SLEEP, copies memory by DMA, reads an A/D conversion, sends a CAN frame from an HCAN
-mailbox, exchanges a byte on SCI3 in clocked synchronous mode and times two edges on TI0A
-with the ATU-II input capture, and leaves a result byte for each (the CAN frame and the SCI
+mailbox, exchanges a byte on SCI3 in clocked synchronous mode, times two edges on TI0A
+and two on TIO3A with the ATU-II input captures (ICR0A, GR3A), and leaves a result byte for each (the CAN frame and the SCI
 byte are checked on the wire too).
 Breaking any of those peripherals in the emulator makes it fail. A tag `v*` builds the Windows programs, checks that they need no Visual C++
 runtime (`.cargo/config.toml` links it in) and puts them on a draft release

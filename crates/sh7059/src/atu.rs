@@ -7,6 +7,9 @@
 //!   OVF0 and interrupt OVI0 (the firmware times its diagnostic protocol on TCNT0); and
 //!   its input captures: an edge on TI0A–TI0D that TIOR0 selects copies TCNT0 into
 //!   ICR0A–ICR0D and sets ICF0A–ICF0D, at the edge's own cycle;
+//! - channels 3 to 5, input capture: an edge on TIO3A–TIO5D that TIOR selects (IO = 100
+//!   rising, 101 falling, 11x both) copies the channel's TCNT into the general register
+//!   and sets its IMF flag (interrupt IMI), at the edge's own cycle;
 //! - channel 10, the tooth part: TCNT10A, 32 bits on the φ' of PSCR4 while STR10 is set;
 //!   on each TI10 edge that TCR10 selects, TCNT10A goes to ICR10A and restarts at 1,
 //!   TCNT10B counts the edge (setting CMF10B when it counts on from OCR10B), ICF10A is
@@ -51,7 +54,7 @@
 //!   counter cleared on a match runs 0..=GR (period GR + 1), a PWM timer runs 1..=CYLR
 //!   (period CYLR), and a counter started on its compare value matches on the first count.
 //!
-//! Not modelled yet: input capture on channels 1 to 5 (their GRs), the capture of
+//! Not modelled yet: input capture on channels 1 and 2 (their GRs), the capture of
 //! ICR0D on a channel 10 compare match, the interval interrupts of channel 0 (ITVRR),
 //! the noise canceler of channel 10, other clocks for channel 1 than AGCKM, OCR1 and
 //! channel 1's second counter TCNT1B, the compares of channel 2A, one-shot pulses
@@ -1099,6 +1102,41 @@ impl Atu {
         taken
     }
 
+    /// An edge on TIO3A–TIO5D (channel `ch` 3..=5, general register `g` 0..=3 for A..D)
+    /// at cycle `at`: if TIOR makes that register an input capture of this edge (IO =
+    /// 100 rising, 101 falling, 11x both), the channel's TCNT at that cycle goes to the
+    /// register and its IMF flag is set in TSR3. Returns whether it was captured.
+    pub fn capture_gr(
+        &mut self,
+        io: &mut [u8],
+        at: u64,
+        ch: usize,
+        g: usize,
+        rising: bool,
+    ) -> bool {
+        if !(3..=5).contains(&ch) || g > 3 {
+            return false;
+        }
+        let i = ch - 2;
+        let base = CH345[i - 1];
+        let tior = r8(io, if g < 2 { base + 0x0B } else { base + 0x0A });
+        let nib = if g % 2 == 0 { tior & 0x0F } else { tior >> 4 };
+        let taken = match nib & 7 {
+            4 => rising,
+            5 => !rising,
+            6 | 7 => true,
+            _ => false,
+        };
+        if taken {
+            let c = &self.cnt[i];
+            let v = c.value.wrapping_add(c.elapsed(at.max(c.base)) as u16);
+            w16(io, base + 2 + 2 * g as u32, v);
+            set16(io, TSR3, 1 << (5 * (i as u16 - 1) + g as u16));
+            self.captures += 1;
+        }
+        taken
+    }
+
     /// TSR10 flags whose interrupt is held back: CMF10G until the TI10 edge after its
     /// match when IREG is set (TIER10 bit 4).
     pub fn held10(&self, io: &[u8]) -> u16 {
@@ -1346,6 +1384,37 @@ mod tests {
         write8(&mut a, &mut io, 101 * cpc, 0xFFFF_F4AA, 0x10);
         a.advance(101 * cpc + 0x1_0000 * cpc, &mut io);
         assert_eq!(r16(&io, TSR3) & 0x0010, 0x0010, "OVF3");
+    }
+
+    #[test]
+    fn a_general_register_captures_the_edges_tior_selects() {
+        let (mut a, mut io) = io();
+        write8(&mut a, &mut io, 0, 0xFFFF_F4AB, 0x64); // TIOR3A: A rising (100), B both (110)
+        write8(&mut a, &mut io, 0, 0xFFFF_F4AA, 0x05); // TIOR3B: C falling (101)
+        write8(&mut a, &mut io, 0, TSTR1, 0x10); // TCNT3 at Pφ: 4 cycles a count
+        assert!(a.capture_gr(&mut io, 400, 3, 0, true), "A, rising");
+        assert_eq!(r16(&io, 0xFFFF_F4A2), 100);
+        assert_eq!(r16(&io, TSR3) & 1, 1, "IMF3A");
+        assert!(
+            !a.capture_gr(&mut io, 800, 3, 0, false),
+            "A ignores the falling edge"
+        );
+        assert_eq!(r16(&io, 0xFFFF_F4A2), 100);
+        assert!(a.capture_gr(&mut io, 800, 3, 1, false), "B takes both");
+        assert!(a.capture_gr(&mut io, 1200, 3, 1, true));
+        assert_eq!((r16(&io, 0xFFFF_F4A4), r16(&io, TSR3) & 2), (300, 2));
+        assert!(!a.capture_gr(&mut io, 1600, 3, 2, true), "C only falling");
+        assert!(a.capture_gr(&mut io, 1600, 3, 2, false));
+        assert_eq!(r16(&io, 0xFFFF_F4A6), 400);
+        assert!(
+            !a.capture_gr(&mut io, 2000, 3, 3, true),
+            "D is not a capture"
+        );
+        assert!(
+            !a.capture_gr(&mut io, 2000, 4, 0, true),
+            "channel 4 not set"
+        );
+        assert_eq!(a.captures, 4);
     }
 
     #[test]

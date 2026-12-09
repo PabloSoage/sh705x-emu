@@ -197,6 +197,8 @@ pub fn wire_eeproms(chip: &mut sh7059::Sh7059, image: &Eeprom, layout: Layout) {
 /// Port A data register: PA11 high turns the throttle driver off (the firmware's
 /// power-on test of it, `0x31566`) [MED].
 pub const PADR: u32 = 0xFFFF_F726;
+/// Port A I/O register: the firmware sets 0x6CC0, PA11 an output and PA4 an input [MED].
+pub const PAIOR: u32 = 0xFFFF_F720;
 /// Port B data register: PB11 reads SCI4's receive line [MED].
 pub const PBDR: u32 = 0xFFFF_F738;
 /// Port B I/O register.
@@ -210,7 +212,10 @@ pub const PJIOR: u32 = 0xFFFF_F766;
 ///   every other bit, and the chip on PJ0, read 0 [SUP];
 /// - SCI4: the chips on PD5 and PD6 report no fault (0), the first bit on PB11;
 /// - PJ13 and PJ15 are high: two output stages' fault lines, low on a fault (P1407 and
-///   P0403) [MED].
+///   P0403) [MED];
+/// - PA4 reads TIO3A: the firmware captures GR3A on both edges of TIO3A and reads PA4 in
+///   the capture interrupt to know which edge it was, to add up the time high and low
+///   of a PWM input [DER]. It follows whatever drives `Pin::Tio(3, 0)`.
 ///
 /// On a channel with no EEPROM the data line reads low when no chip drives it, as it
 /// did with nothing there ([`sh7059::sci::Fixed`]`(0)`).
@@ -271,6 +276,7 @@ pub fn wire_status(chip: &mut sh7059::Sh7059) {
         (PJDR, PJIOR, 13, Level::Fixed(true)),
         (PJDR, PJIOR, 15, Level::Fixed(true)),
         (PBDR, PBIOR, 11, Level::SciData(4)),
+        (PADR, PAIOR, 4, Level::Pin(sh7059::pins::Pin::Tio(3, 0))),
     ] {
         chip.inputs.push(InputPin {
             dr,

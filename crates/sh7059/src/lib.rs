@@ -158,6 +158,9 @@ pub enum Level {
     /// The data line from the peer of this SCI channel ([`sci::Peer::data_out`]): the
     /// pin is wired to the channel's receive line and read as a port bit.
     SciData(usize),
+    /// The level the last edge of [`Sh7059::stimulus`] on this pin left (low before any):
+    /// a timer input pin the firmware also reads as a port bit.
+    Pin(pins::Pin),
 }
 
 /// Most wires a chip takes.
@@ -280,6 +283,8 @@ pub struct Sh7059 {
     /// The input pin edges taken, each at its cycle, while someone keeps them (an
     /// oscilloscope); the oldest go past [`EDGES_KEPT`].
     pub edge_log: Option<std::collections::VecDeque<pins::Edge>>,
+    /// The level each input pin's last edge left, for [`Level::Pin`].
+    pin_levels: Vec<(pins::Pin, bool)>,
     /// Other nodes on the CAN bus of HCAN channel 0, if any.
     pub can_source: Option<Box<dyn hcan::CanSource>>,
     /// Frames the nodes of [`Sh7059::can_source`] have put on the bus, for tools that
@@ -327,6 +332,7 @@ impl Sh7059 {
             wires: Vec::new(),
             stimulus: None,
             edge_log: None,
+            pin_levels: Vec::new(),
             can_source: None,
             heard: Vec::new(),
             pending: (0, 0),
@@ -468,6 +474,7 @@ impl Sh7059 {
                 let high = match p.level {
                     Level::Fixed(h) => h,
                     Level::SciData(k) => self.sci.ch[k].peer.data_out(),
+                    Level::Pin(pin) => self.pin_levels.iter().any(|&(q, h)| q == pin && h),
                 };
                 *b = if high { *b | m } else { *b & !m };
             }
@@ -714,11 +721,19 @@ impl Sh7059 {
                 }
                 log.push_back(e);
             }
+            match self.pin_levels.iter_mut().find(|(q, _)| *q == e.pin) {
+                Some(l) => l.1 = e.high,
+                None => self.pin_levels.push((e.pin, e.high)),
+            }
             match e.pin {
                 pins::Pin::Ti0(k) => {
                     self.atu.capture(&mut self.io, e.at, k as usize & 3, e.high);
                 }
                 pins::Pin::Ti10 => self.atu.ti10_edge(&mut self.io, e.at, e.high),
+                pins::Pin::Tio(ch, g) => {
+                    self.atu
+                        .capture_gr(&mut self.io, e.at, ch as usize, g as usize, e.high);
+                }
             }
         }
     }

@@ -56,14 +56,15 @@ fn pin_code(p: Pin) -> u8 {
     match p {
         Pin::Ti0(k) => k,
         Pin::Ti10 => 10,
+        Pin::Tio(ch, g) => 16 + 4 * ch + g,
     }
 }
 
 fn pin_of(code: u8) -> Pin {
-    if code == 10 {
-        Pin::Ti10
-    } else {
-        Pin::Ti0(code)
+    match code {
+        10 => Pin::Ti10,
+        16.. => Pin::Tio((code - 16) / 4, (code - 16) % 4),
+        _ => Pin::Ti0(code),
     }
 }
 

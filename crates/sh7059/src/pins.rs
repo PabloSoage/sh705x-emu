@@ -9,6 +9,9 @@ pub enum Pin {
     Ti0(u8),
     /// TI10: the ATU-II channel 10 tooth input (AGCK).
     Ti10,
+    /// TIO3A–TIO5D: channel `ch` (3..=5) and general register `g` (0..=3 for A..D). An
+    /// edge is captured into the general register when TIOR makes it an input capture.
+    Tio(u8, u8),
 }
 
 /// One edge: when, where, and the level after it.
@@ -154,6 +157,83 @@ impl Stimulus for SquareWave {
     }
 }
 
+/// A pulse-width modulated signal on one pin: a frequency and a duty (the fraction of
+/// each period it is high), both settable while it runs, as a PWM sensor or a
+/// generator's load signal gives. `key` sets the frequency through [`Stimulus::set`] and
+/// `key` followed by `.duty` the duty. A frequency of 0, or a duty of 0 or 1, stops the
+/// edges: the pin stays where the last one left it.
+#[derive(Clone, Debug)]
+pub struct Pwm {
+    /// The pin.
+    pub pin: Pin,
+    /// The name its frequency is set by; its duty is `key.duty`.
+    pub key: &'static str,
+    /// CPU cycles per second.
+    pub clock: f64,
+    hz: f64,
+    duty: f64,
+    /// Cycle of the next edge, kept fractional so the period does not drift.
+    next: f64,
+    high: bool,
+}
+
+impl Pwm {
+    /// A signal at `hz` with `duty` high, its first rising edge at cycle `start`.
+    pub fn new(pin: Pin, key: &'static str, hz: f64, duty: f64, clock: f64, start: u64) -> Self {
+        Self {
+            pin,
+            key,
+            clock,
+            hz,
+            duty: duty.clamp(0.0, 1.0),
+            next: start as f64,
+            high: false,
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.hz > 0.0 && self.duty > 0.0 && self.duty < 1.0
+    }
+}
+
+impl Stimulus for Pwm {
+    fn peek(&self) -> Option<Edge> {
+        self.running().then_some(Edge {
+            at: self.next as u64,
+            pin: self.pin,
+            high: !self.high,
+        })
+    }
+
+    fn take(&mut self) -> Option<Edge> {
+        let e = self.peek()?;
+        self.high = !self.high;
+        let part = if self.high {
+            self.duty
+        } else {
+            1.0 - self.duty
+        };
+        self.next += self.clock / self.hz * part;
+        Some(e)
+    }
+
+    fn set(&mut self, key: &str, value: f64, now: u64) {
+        let was = self.running();
+        if key == self.key {
+            self.hz = value;
+        } else if key.strip_suffix(".duty") == Some(self.key) {
+            self.duty = value.clamp(0.0, 1.0);
+        } else {
+            return;
+        }
+        if !was && self.running() {
+            // Starts at `now` with a rising edge.
+            self.next = now as f64;
+            self.high = false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +279,34 @@ mod tests {
         assert_eq!(w.peek().map(|e| e.at), Some(40_000));
         w.set_hz(10_000.0, 1000);
         assert_eq!(w.peek().map(|e| e.at), Some(5000));
+    }
+
+    #[test]
+    fn a_pwm_signal_keeps_its_duty_and_can_change_it() {
+        // 1 kHz, 25 % high, at 80 MHz: 20 000 cycles high, 60 000 low.
+        let mut p = Pwm::new(Pin::Tio(3, 0), "pwm", 1000.0, 0.25, 80e6, 0);
+        let at: Vec<(u64, bool)> = std::iter::from_fn(|| p.take())
+            .take(4)
+            .map(|e| (e.at, e.high))
+            .collect();
+        assert_eq!(
+            at,
+            [(0, true), (20_000, false), (80_000, true), (100_000, false)]
+        );
+        p.set("pwm.duty", 0.5, 100_000);
+        assert_eq!(
+            p.take().map(|e| e.at),
+            Some(160_000),
+            "the low part already begun"
+        );
+        assert_eq!(
+            p.take().map(|e| e.at),
+            Some(200_000),
+            "then half a period high"
+        );
+        p.set("pwm.duty", 1.0, 200_000);
+        assert!(p.peek().is_none(), "a duty of 1: no edges");
+        p.set("pwm.duty", 0.5, 300_000);
+        assert_eq!(p.peek().map(|e| (e.at, e.high)), Some((300_000, true)));
     }
 }

@@ -28,7 +28,8 @@ usage: sh705x info  --flash <flash.bin> [--eeprom <eeprom.bin>]
        sh705x disasm --flash <flash.bin> --from <addr> [--count <instructions>]
        sh705x obd   --flash <flash.bin> [--eeprom <eeprom.bin>] [--boot <instructions>]
                     [--adc <channel:code>]... [--rpm <rpm>] [--sensors on|idle|off]
-                    [--sensor <key=value>]... [--maf-hz <hz>] [--peers abs|car|none]
+                    [--sensor <key=value>]... [--maf-hz <hz>] [--tio3a <hz>:<duty %>]
+                    [--peers abs|car|none]
                     [--status <sci.chip=byte>]...
                     <ELM327 command>...
        sh705x serve --flash <flash.bin> [--eeprom <eeprom.bin>] [--port <port>]
@@ -64,7 +65,9 @@ commands:
           on), idling with --rpm (idle), or all at code 0 (off); --sensor sets one in
           physical units, as the ECU reports it (coolant=90, rail=30, battery=13.8...;
           an unknown key lists them all; maf is g/s, a square wave on TI0C); --adc
-          sets a raw code and --maf-hz the MAF frequency on top of all that; the ABS
+          sets a raw code and --maf-hz the MAF frequency on top of all that;
+          --tio3a puts a PWM signal on TIO3A (PA4), which the firmware times
+          on both edges and turns into a duty in percent at 0xFFFEB914; the ABS
           sends its frame 0x1E9 on the bus unless --peers none; --peers car adds the
           car's other nodes as they send standing still; --status 4.1=FF has a status
           chip report a byte (SCI3 chips 0 and 1 on PJ1 and PJ0, SCI4 on PD5 and PD6;
@@ -197,6 +200,8 @@ pub struct EcuOptions {
     pub sensor: Vec<String>,
     /// Frequency of the MAF's square wave on TI0C, over what the sensors give.
     pub maf_hz: Option<u32>,
+    /// A PWM signal on TIO3A: frequency in Hz and duty in percent.
+    pub tio3a: Option<(u32, u32)>,
     /// Status chips set to report a byte: channel, chip, byte ([`board::set_status`]).
     pub status: Vec<(usize, usize, u8)>,
     /// Other nodes on the bus: "abs" (the default), "car" or "none".
@@ -207,6 +212,18 @@ pub struct EcuOptions {
 /// silent on CAN below code 230 (measured). The board's divider is not known, so this
 /// is not a voltage [SUP].
 pub const IGNITION_ON: u16 = 600;
+
+/// Parses `--tio3a hz:duty`: a frequency above 0 and a duty from 0 to 100 percent.
+fn parse_pwm(value: &str) -> Result<(u32, u32), String> {
+    let bad = || format!("--tio3a wants hz:duty (whole numbers, duty 0-100 %), got '{value}'");
+    let (h, d) = value.split_once(':').ok_or_else(bad)?;
+    let hz: u32 = h.parse().map_err(|_| bad())?;
+    let duty: u32 = d.trim_end_matches('%').parse().map_err(|_| bad())?;
+    if hz == 0 || duty > 100 {
+        return Err(bad());
+    }
+    Ok((hz, duty))
+}
 
 /// Parses `--adc channel:code`.
 fn parse_adc(value: &str) -> Result<(usize, u16), String> {
@@ -252,6 +269,7 @@ fn parse_ecu(
         sensors: None,
         sensor: Vec::new(),
         maf_hz: None,
+        tio3a: None,
         peers: "abs".into(),
         status: Vec::new(),
     };
@@ -287,6 +305,7 @@ fn parse_ecu(
                         .map_err(|_| format!("bad --maf-hz '{value}'"))?,
                 )
             }
+            "--tio3a" => o.tio3a = Some(parse_pwm(value)?),
             "--peers" => {
                 if !["abs", "car", "none"].contains(&value.as_str()) {
                     return Err(format!("--peers is abs, car or none, not '{value}'"));
@@ -1087,6 +1106,16 @@ fn boot(o: &EcuOptions) -> Result<Machine, String> {
             sh7059::pins::Pin::Ti0(2),
             engine::sensors::MAF_KEY,
             hz,
+            engine::wheel::CYCLES_PER_S,
+            0,
+        )));
+    }
+    if let Some((hz, duty)) = o.tio3a {
+        pins.0.push(Box::new(sh7059::pins::Pwm::new(
+            sh7059::pins::Pin::Tio(3, 0),
+            "tio3a",
+            f64::from(hz),
+            f64::from(duty) / 100.0,
             engine::wheel::CYCLES_PER_S,
             0,
         )));
