@@ -364,6 +364,13 @@ Names come from three places:
   own catalogue gives the descriptor). Neither is kept with the emulator: such
   catalogues are often someone else's data, and stay on your disk.
 
+![An A2L imported: the maps listed under its names, and the selected one, a 20×20 map, as "Boost_Target"](docs/img/gui-maps-a2l.png)
+
+*An A2L imported into the maps window. This one is made up by the screenshots test (every
+map of the catalogue under a placeholder name, the two this README talks about named, and
+three variables), so the picture carries no real calibration names; a real A2L names them
+the same way.*
+
 The same window has the calibration's fault codes, on the Astra's: the 202 codes as the
 flash holds them, enabled or disabled (tables A and C both 0 disable one, as a workshop
 file does), what the ECU does while one is active, and their tests live. Every test reports

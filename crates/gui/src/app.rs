@@ -1418,6 +1418,40 @@ mod tests {
         t.join().unwrap();
     }
 
+    /// A made-up A2L for the README's picture (see `screenshots`): no real calibration names.
+    fn demo_a2l(flash: &[u8]) -> String {
+        let mut s = String::from(
+            "ASAP2_VERSION 1 51\n/begin PROJECT DEMO \"\" /begin MODULE ECU \"\"\n\
+             /begin COMPU_METHOD CM_rpm \"\" LINEAR \"%6.1\" \"rpm\" COEFFS_LINEAR 1 0 /end COMPU_METHOD\n\
+             /begin COMPU_METHOD CM_nm \"\" LINEAR \"%6.1\" \"Nm\" COEFFS_LINEAR 1 0 /end COMPU_METHOD\n\
+             /begin COMPU_METHOD CM_mpa \"\" LINEAR \"%6.2\" \"MPa\" COEFFS_LINEAR 1 0 /end COMPU_METHOD\n",
+        );
+        let ram = engine::software::KNOWN[0].ram;
+        for (name, desc, cm, a) in [
+            ("nmot", "engine speed", "CM_rpm", ram.rpm),
+            ("trq_net", "net torque", "CM_nm", ram.torque),
+            ("p_rail_sp", "rail pressure asked", "CM_mpa", ram.rail_asked),
+        ] {
+            s += &format!(
+                "/begin MEASUREMENT {name} \"{desc}\" FLOAT32_IEEE {cm} 0 0 -1e6 1e6 ECU_ADDRESS 0x{a:08X} /end MEASUREMENT\n"
+            );
+        }
+        for f in session::maps::catalog(flash) {
+            let m = &f.map;
+            let name = match m.desc {
+                0x9DADC => "Boost_Target".to_string(),
+                0x9DE14 => "VNT_Duty".to_string(),
+                d => format!("{}_{:06X}", if m.dims() == 3 { "Map" } else { "Curve" }, d),
+            };
+            let kind = if m.dims() == 3 { "MAP" } else { "CURVE" };
+            s += &format!(
+                "/begin CHARACTERISTIC {name} \"demo\" {kind} 0x{:06X} RL 0 CM_rpm 0 1 /end CHARACTERISTIC\n",
+                m.z_at
+            );
+        }
+        s + "/end MODULE /end PROJECT\n"
+    }
+
     #[test]
     #[ignore = "writes docs/img; needs SH705X_FLASH and a GPU or WARP"]
     fn screenshots() {
@@ -1506,6 +1540,36 @@ mod tests {
             h.render().unwrap().save(&path).unwrap();
             eprintln!("{}", path.display());
         }
+        h.state().send(Cmd::Quit);
+        t.join().unwrap();
+        // An A2L imported. The README's picture must not carry anyone's calibration names, so
+        // the A2L is made up here: every map of the flash's catalogue under a placeholder
+        // name in a group by its size, the two maps this README names under those names, and
+        // three variables of engine::software.
+        let Some((mut app, t)) = tracing_maps() else {
+            return;
+        };
+        let a2l = session::names::read_a2l(&demo_a2l(&app.flash));
+        let (vars, data) = (a2l.vars.len(), a2l.data.len());
+        app.send(Cmd::ImportA2l(a2l));
+        wait_for(&app.shared, |s| {
+            s.maps
+                .as_ref()
+                .is_some_and(|m| m.lock().unwrap().names.maps.len() > 100)
+        });
+        app.maps_view = true;
+        app.maps.selected = Some(0x9DADC);
+        app.maps.mode = crate::mapview::Mode::Heat;
+        app.maps.note = Some(format!(
+            "A2L: {vars} variables, {data} calibration entries read"
+        ));
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1400.0, 900.0))
+            .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
+        h.run_steps(3);
+        let path = dir.join("gui-maps-a2l.png");
+        h.render().unwrap().save(&path).unwrap();
+        eprintln!("{}", path.display());
         h.state().send(Cmd::Quit);
         t.join().unwrap();
         // The fault codes page: the DPF sensor at the top of its range, the codes read,

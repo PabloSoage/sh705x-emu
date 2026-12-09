@@ -111,7 +111,7 @@ pub struct MapView {
     profiles: Vec<Profile>,
     profile: usize,
     /// What the last file read said.
-    note: Option<String>,
+    pub(crate) note: Option<String>,
     /// The page shown.
     pub(crate) page: Page,
     /// The fault codes page.
