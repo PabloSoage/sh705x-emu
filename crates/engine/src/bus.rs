@@ -64,6 +64,54 @@ impl CanSource for Periodic {
     }
 }
 
+/// Several sources on one bus: their frames in time order.
+#[derive(Default)]
+pub struct Merged(pub Vec<Box<dyn CanSource>>);
+
+impl Merged {
+    /// The source whose next frame comes first.
+    fn first(&self) -> Option<usize> {
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(|(k, s)| s.peek().map(|(at, _)| (k, at)))
+            .min_by_key(|&(_, at)| at)
+            .map(|(k, _)| k)
+    }
+}
+
+impl CanSource for Merged {
+    fn peek(&self) -> Option<(u64, Frame)> {
+        self.0[self.first()?].peek()
+    }
+
+    fn take(&mut self) -> Option<(u64, Frame)> {
+        let k = self.first()?;
+        self.0[k].take()
+    }
+}
+
+/// A frame given as `ID:DATA@MS`: a standard identifier and the data bytes in hex, and the
+/// period in ms (`4E9:0011223344@760`). For frames the caller has from their own car.
+pub fn parse_periodic(s: &str) -> Result<(Frame, f64), String> {
+    let bad = || format!("bad frame '{s}': wants ID:DATA@MS, hex ID and data");
+    let (frame, ms) = s.split_once('@').ok_or_else(bad)?;
+    let (id, data) = frame.split_once(':').ok_or_else(bad)?;
+    let id = u32::from_str_radix(id.trim_start_matches("0x"), 16).map_err(|_| bad())?;
+    if id > 0x7FF || data.len() % 2 != 0 || data.len() > 16 {
+        return Err(bad());
+    }
+    let bytes = (0..data.len() / 2)
+        .map(|k| u8::from_str_radix(&data[2 * k..2 * k + 2], 16))
+        .collect::<Result<Vec<u8>, _>>()
+        .map_err(|_| bad())?;
+    let ms: f64 = ms.parse().map_err(|_| bad())?;
+    if ms.is_nan() || ms <= 0.0 {
+        return Err(bad());
+    }
+    Ok((Frame::standard(id, &bytes), ms))
+}
+
 /// The road speed the wheels turn at, set from outside while they are on the bus.
 #[derive(Clone, Debug, Default)]
 pub struct Road(Arc<AtomicU64>);
@@ -177,7 +225,9 @@ pub fn abs() -> Periodic {
 /// The car's other nodes as the ECU hears them standing still: for each identifier the
 /// firmware listens to that the car sent (scanmatik-bench `60-identificar-app.log`), its
 /// most frequent frame at its measured period [MED]. Left out: 0x4E1, which carries part
-/// of the VIN, and 0x4E9, which may carry the odometer [SUP]; 0x680, the immobilizer's
+/// of the VIN, and 0x4E9, which may carry the odometer [SUP] and whose last byte the
+/// firmware checks against its EEPROM and calibration: without it the pedal is cut to half
+/// [MED] (pass your own car's with `--can` where a tool takes it); 0x680, the immobilizer's
 /// side, is not sent by any of them. Frames with rolling counters are frozen at their most
 /// frequent value [SUP].
 pub fn car() -> Periodic {
@@ -282,6 +332,36 @@ mod tests {
                 (2_400_000, 0x0C1)
             ]
         );
+    }
+
+    #[test]
+    fn merged_sources_give_their_frames_in_time_order() {
+        let mut a = Periodic::default();
+        a.add(Frame::standard(0x0C1, &[1]), 10.0, 0);
+        let mut b = Periodic::default();
+        b.add(Frame::standard(0x4E9, &[2]), 15.0, 0);
+        let mut m = Merged(vec![Box::new(a), Box::new(b)]);
+        let got: Vec<(u64, u32)> = std::iter::from_fn(|| m.take())
+            .take(5)
+            .map(|(t, f)| (t, f.id))
+            .collect();
+        assert_eq!(
+            got[2..],
+            [(800_000, 0x0C1), (1_200_000, 0x4E9), (1_600_000, 0x0C1)]
+        );
+        assert!(Merged::default().peek().is_none());
+    }
+
+    #[test]
+    fn a_periodic_frame_parses_from_text() {
+        let (f, ms) = parse_periodic("4E9:00112233@760").unwrap();
+        assert_eq!(
+            (f.id, &f.data[..f.dlc as usize], ms),
+            (0x4E9, &[0, 0x11, 0x22, 0x33][..], 760.0)
+        );
+        for bad in ["4E9:001@10", "800:00@10", "4E9:00", "4E9:00@0", "x:00@10"] {
+            assert!(parse_periodic(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

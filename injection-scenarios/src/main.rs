@@ -10,10 +10,10 @@ mod dyno;
 mod grid;
 mod runner;
 
-use accel::{read_pedal, run_accel, AccelOptions};
+use accel::{read_pedal, run_accel, AccelOptions, Watch};
 use dyno::{run_dyno, DynoOptions};
 use grid::{run_grid, GridOptions};
-use runner::{run_scenario, ScenarioOptions};
+use runner::{run_scenario, CarInputs, ScenarioOptions};
 
 const DEFAULT_FLASH: &str = "flash.bin";
 
@@ -27,11 +27,16 @@ Usage:
   injection-scenarios dyno     [--flash <path>] [--compare <path>] [--gear <1-6>] [--start <rpm>] [--end <rpm>]
   injection-scenarios accel    [--flash <path>] --gear <1-6> --rpm <start rpm> --pedal-csv <t,pedal.csv> [--warm <s>]
                                [--mass <kg>] [--crr <c>] [--cda <m2>] [--intake <degC, 30>]
-                               [--sensor <key=value>]...
+                               [--sensor <key=value>]... [--watch <hex RAM address>[:u8]]...
+  All four also take [--eeprom <8 KB dump>] [--can <ID:DATA@MS>]...
 
 accel plays a pedal against time (CSV with a header, t in s and pedal travel in %) with
 the engine free in gear: its speed comes from the firmware's net torque and the car's load,
 and it prints t,pedal,rpm,kmh,torque,fuel,pedal_ram every 100 ms after --warm (4 s held at the start).
+Each --watch adds a column with the f32 (or byte, :u8) at that RAM address. Without --eeprom the
+serial EEPROM reads erased, and the firmware treats what it keeps there as missing; each --can
+adds a frame another node sends every MS ms (hex ID and data), for frames of your own car that
+the firmware checks against its EEPROM; the wheels' frames are always there.
 
 --flash defaults to ./flash.bin; supply a flash image of a chip you own.
 
@@ -81,6 +86,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         opts.millis = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(450);
                         i += 2;
                     }
+                    name @ ("--eeprom" | "--can") => {
+                        opts.car
+                            .option(name, args.get(i + 1).map_or("", |s| s.as_str()))?;
+                        i += 2;
+                    }
                     _ => {
                         eprintln!("Unknown scenario option: {}", args[i]);
                         i += 1;
@@ -94,6 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut flash_a = DEFAULT_FLASH.to_string();
             let mut flash_b = None;
             let mut gear = 4;
+            let mut car = CarInputs::default();
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -101,6 +112,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(f) = args.get(i + 1) {
                             flash_a = f.clone();
                         }
+                        i += 2;
+                    }
+                    name @ ("--eeprom" | "--can") => {
+                        car.option(name, args.get(i + 1).map_or("", |s| s.as_str()))?;
                         i += 2;
                     }
                     "--compare" => {
@@ -121,6 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pedal_list: vec![0.0, 20.0, 40.0, 60.0, 80.0, 100.0],
                 gear,
                 millis: 450,
+                car,
             };
             let table = run_grid(&opts)?;
             println!("{table}");
@@ -158,6 +174,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .unwrap_or(4200.0);
                         i += 2;
                     }
+                    name @ ("--eeprom" | "--can") => {
+                        opts.car
+                            .option(name, args.get(i + 1).map_or("", |s| s.as_str()))?;
+                        i += 2;
+                    }
                     _ => i += 1,
                 }
             }
@@ -176,6 +197,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cd_a: None,
                 intake_c: 30.0,
                 sensors: Vec::new(),
+                watch: Vec::new(),
+                car: CarInputs::default(),
             };
             let mut i = 2;
             while i < args.len() {
@@ -190,6 +213,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "--crr" => o.c_rr = Some(v.parse().map_err(|_| format!("bad --crr '{v}'"))?),
                     "--sensor" => o.sensors.push(v),
+                    "--watch" => o.watch.push(Watch::parse(&v)?),
+                    name @ ("--eeprom" | "--can") => {
+                        o.car.option(name, &v)?;
+                    }
                     "--intake" => {
                         o.intake_c = v.parse().map_err(|_| format!("bad --intake '{v}'"))?
                     }

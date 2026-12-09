@@ -1,6 +1,6 @@
 //! 2D Operating Grid Evaluation and Calibration Comparison.
 
-use crate::runner::{run_scenario, ScenarioOptions, ScenarioResult};
+use crate::runner::{run_scenario, CarInputs, ScenarioOptions, ScenarioResult};
 use std::fmt::Write as _;
 
 pub struct GridOptions {
@@ -10,6 +10,8 @@ pub struct GridOptions {
     pub pedal_list: Vec<f64>,
     pub gear: u8,
     pub millis: u64,
+    /// The EEPROM and the frames of the rest of the car.
+    pub car: CarInputs,
 }
 
 pub fn run_grid(opts: &GridOptions) -> Result<String, String> {
@@ -40,6 +42,7 @@ pub fn run_grid(opts: &GridOptions) -> Result<String, String> {
                 pedal_pct: pedal,
                 gear: opts.gear,
                 millis: opts.millis,
+                car: opts.car.clone(),
             };
             let res_a = run_scenario(&sc_a)?;
             row_a.push(res_a);
@@ -51,6 +54,7 @@ pub fn run_grid(opts: &GridOptions) -> Result<String, String> {
                     pedal_pct: pedal,
                     gear: opts.gear,
                     millis: opts.millis,
+                    car: opts.car.clone(),
                 };
                 let res_b = run_scenario(&sc_b)?;
                 row_b.push(res_b);

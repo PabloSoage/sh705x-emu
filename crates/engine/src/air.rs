@@ -88,8 +88,14 @@ mod tests {
     fn with_boost_the_efficiency_is_the_cars() {
         assert_eq!(volumetric_efficiency(2000.0, 100.0), VOLUMETRIC_EFFICIENCY);
         assert!((volumetric_efficiency(2000.0, 200.0) - 0.835).abs() < 1e-12);
-        assert!((volumetric_efficiency(1000.0, 250.0) - 0.927).abs() < 1e-12, "held below");
-        assert!((volumetric_efficiency(5000.0, 250.0) - 0.751).abs() < 1e-12, "held above");
+        assert!(
+            (volumetric_efficiency(1000.0, 250.0) - 0.927).abs() < 1e-12,
+            "held below"
+        );
+        assert!(
+            (volumetric_efficiency(5000.0, 250.0) - 0.751).abs() < 1e-12,
+            "held above"
+        );
         // Halfway between the two pressures, halfway between the two efficiencies.
         let mid = volumetric_efficiency(1500.0, 150.0);
         assert!((mid - (0.85 + 0.927) / 2.0).abs() < 1e-12, "{mid}");

@@ -2,8 +2,8 @@
 //! the firmware's net torque and the car's load ([`engine::vehicle::Vehicle`]), not from a
 //! set point. For checking an acceleration against a recording of the car.
 
-use crate::runner::addrs_for;
-use engine::bus::{Road, RollingWheels};
+use crate::runner::{addrs_for, CarInputs};
+use engine::bus::Road;
 use engine::crank::Crank;
 use engine::plants::{f32_at, Plants, Wiring, ASTRA};
 use engine::sensors::{input, maf_hz, pedal_sensors, Sensors, MAF_KEY};
@@ -38,6 +38,38 @@ pub struct AccelOptions {
     pub intake_c: f64,
     /// Other sensors, `key=value` in physical units (engine::sensors).
     pub sensors: Vec<String>,
+    /// The EEPROM and the frames of the rest of the car.
+    pub car: CarInputs,
+    /// RAM printed as extra columns, named `0x...`.
+    pub watch: Vec<Watch>,
+}
+
+/// A RAM value printed by `accel`: an f32, or a byte.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Watch {
+    pub addr: u32,
+    pub byte: bool,
+}
+
+impl Watch {
+    /// `FFFF0D50` (f32) or `FFFEF7EE:u8`, with or without `0x`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let (a, byte) = match s.strip_suffix(":u8") {
+            Some(a) => (a, true),
+            None => (s.strip_suffix(":f32").unwrap_or(s), false),
+        };
+        let addr = u32::from_str_radix(a.trim_start_matches("0x"), 16)
+            .map_err(|_| format!("bad --watch '{s}'"))?;
+        Ok(Self { addr, byte })
+    }
+
+    fn read(&self, m: &Machine) -> f64 {
+        if self.byte {
+            m.chip.peek(self.addr) as f64
+        } else {
+            f32_at(m, self.addr)
+        }
+    }
 }
 
 /// The pedal at `t`, linear between the samples, held past the ends.
@@ -79,11 +111,11 @@ pub fn read_pedal(text: &str) -> Result<Vec<(f64, f64)>, String> {
 /// Runs the pedal and returns CSV rows every 100 ms of the run:
 /// `t,pedal,rpm,kmh,torque,fuel,pedal_ram`
 /// (the firmware's net torque, N·m, fuel per stroke, mm³, and the pedal it reads, %).
+/// Each [`AccelOptions::watch`] adds a column with its value.
 pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
     let bytes = std::fs::read(&o.flash).map_err(|e| format!("{}: {e}", o.flash))?;
     let addrs = addrs_for(&bytes)?;
     let mut chip = Sh7059::new(&bytes).map_err(|e| format!("{}: {e}", o.flash))?;
-    board::wire_status(&mut chip);
     chip.adc.input[IGNITION.0] = IGNITION.1;
     let mut sensors = Sensors::idle();
     sensors.set("intake", o.intake_c)?;
@@ -120,7 +152,7 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
     vehicle.cd_a = o.cd_a.unwrap_or(vehicle.cd_a);
     let road = Road::default();
     road.set(vehicle.kmh_at(o.rpm));
-    chip.set_can_source(Box::new(RollingWheels::new(road.clone())));
+    o.car.wire(&mut chip, &road)?;
 
     let mut m = Machine::new(chip, true);
     let wiring = Wiring {
@@ -137,7 +169,11 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
     let ms = |s: f64| (s * 1000.0).round() as u64;
     let warm = ms(o.warm_s);
     let run = ms(o.pedal[o.pedal.len() - 1].0);
-    let mut out = String::from("t,pedal,rpm,kmh,torque,fuel,pedal_ram\n");
+    let mut out = String::from("t,pedal,rpm,kmh,torque,fuel,pedal_ram");
+    for w in &o.watch {
+        write!(out, ",0x{:08X}", w.addr).unwrap();
+    }
+    out.push('\n');
     let mut last: Option<f64> = None;
     for k in 0..warm + run + 1 {
         let t = k as f64 / 1000.0 - o.warm_s;
@@ -153,7 +189,7 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
         m.chip.hcan.ch[0].outbox.clear();
         let st = plants.step(&mut m, 0.001);
         if k >= warm && (k - warm) % 100 == 0 {
-            writeln!(
+            write!(
                 out,
                 "{:.1},{:.1},{:.0},{:.2},{:.1},{:.2},{:.1}",
                 t,
@@ -165,6 +201,10 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
                 f32_at(&m, addrs.pedal_position_ram)
             )
             .unwrap();
+            for w in &o.watch {
+                write!(out, ",{:.3}", w.read(&m)).unwrap();
+            }
+            out.push('\n');
         }
     }
     Ok(out)

@@ -40,6 +40,32 @@ the image (0xC0000): AX36NCLSW420 and AX39NCLSW440 share one layout; AZ07NCLNP03
 AZ03NCLNP000 have their own. Any other release is refused instead of returning zeros.
 `--compare <other.bin>` adds a second image to `grid` and `dyno` and prints the difference.
 
+### accel: a recorded pedal with the engine free
+
+```
+$BIN accel --flash flash.bin --eeprom eeprom.bin --can 4E9:<your car's bytes>@760 \
+           --gear 4 --rpm 1750 --pedal-csv pedal.csv [--watch FFFF0D50] [--watch FFFEF7EE:u8]
+```
+
+The engine speed comes from the firmware's net torque and the car's load. Two things the
+firmware reads from the rest of the car decide whether it runs normally or in a reduced mode
+at full load, so give them for a comparison with the car:
+
+- `--eeprom`: an 8 KB dump of the board's serial EEPROM. Erased (no dump), the firmware takes
+  a stored state of the fuel pump control as missing, sets P062A and caps fuel by a reaction
+  curve (45 mm³ around 2000 rpm on AX36NCLSW420) [MED].
+- `--can 4E9:…@760`: the frame another module sends every 760 ms. The firmware checks its
+  last byte against the EEPROM and its calibration; without the frame it sets P160D and cuts
+  the pedal to half [MED]. Its bytes are your car's, so none ship here.
+
+With both, at full pedal in 4th at 1750 rpm and after 6 s of warm-up the AX36NCLSW420
+image asks for 61 mm³ and 245 N·m; with neither, 45 mm³ and 184 N·m [MED]. `scenario`,
+`grid` and `dyno` take the same two options. Their points last 450 ms, too short for those
+codes to set, so there the two change the torque by 10.5 N·m at most (a full-pedal pull,
+1500–3500 rpm in 4th) [MED].
+
+`--watch ADDR` adds a column with the f32 at that RAM address (`ADDR:u8` for a byte).
+
 ## What it reports
 
 - **scenario**: one operating point — driver-demand torque, delivered/net torque, the smoke

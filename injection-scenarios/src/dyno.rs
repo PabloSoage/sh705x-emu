@@ -1,6 +1,6 @@
 //! Full-throttle dyno pull simulation (Power and Torque curves vs RPM).
 
-use crate::runner::{run_scenario, ScenarioOptions};
+use crate::runner::{run_scenario, CarInputs, ScenarioOptions};
 use std::fmt::Write as _;
 
 pub struct DynoOptions {
@@ -12,6 +12,8 @@ pub struct DynoOptions {
     pub pedal_pct: f64,
     pub gear: u8,
     pub millis: u64,
+    /// The EEPROM and the frames of the rest of the car.
+    pub car: CarInputs,
 }
 
 impl Default for DynoOptions {
@@ -25,6 +27,7 @@ impl Default for DynoOptions {
             pedal_pct: 100.0,
             gear: 4,
             millis: 450,
+            car: CarInputs::default(),
         }
     }
 }
@@ -64,6 +67,7 @@ pub fn run_dyno(opts: &DynoOptions) -> Result<String, String> {
             pedal_pct: opts.pedal_pct,
             gear: opts.gear,
             millis: opts.millis,
+            car: opts.car.clone(),
         };
         let res_a = run_scenario(&sc_a)?;
 
@@ -78,6 +82,7 @@ pub fn run_dyno(opts: &DynoOptions) -> Result<String, String> {
                 pedal_pct: opts.pedal_pct,
                 gear: opts.gear,
                 millis: opts.millis,
+                car: opts.car.clone(),
             };
             let res_b = run_scenario(&sc_b)?;
             let p_kw_b = res_b.delivered_trq_nm * current_rpm * std::f64::consts::PI / 30000.0;

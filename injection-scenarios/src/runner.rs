@@ -6,7 +6,7 @@
 //! enabled". That stands in for a running engine; it is not a bypass of any vehicle security
 //! function, and no such function is modelled or touched here.
 
-use engine::bus::{Road, RollingWheels};
+use engine::bus::{Merged, Periodic, Road, RollingWheels};
 use engine::plants::{f32_at, Plants, Wiring, ASTRA};
 use engine::sensors::{maf_hz, pedal_sensors, Sensors, MAF_KEY};
 use engine::vehicle::Vehicle;
@@ -136,6 +136,54 @@ pub struct ScenarioResult {
     pub maf_gs: f64,
 }
 
+/// What the firmware reads from the rest of the car and the tool cannot make up: without
+/// them it runs in a reduced mode at full load (see the README).
+#[derive(Clone, Debug, Default)]
+pub struct CarInputs {
+    /// An 8 KB dump of the board's serial EEPROM; erased without one.
+    pub eeprom: Option<String>,
+    /// Frames from the car's other nodes, besides the wheels': (frame, period ms).
+    pub can: Vec<(sh7059::hcan::Frame, f64)>,
+}
+
+impl CarInputs {
+    /// Takes `--eeprom <path>` and `--can <ID:DATA@MS>`; false for any other option.
+    pub fn option(&mut self, name: &str, value: &str) -> Result<bool, String> {
+        match name {
+            "--eeprom" => self.eeprom = Some(value.to_string()),
+            "--can" => self.can.push(engine::bus::parse_periodic(value)?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Wires the EEPROM, if given, and the board's status chips after it (as the board has
+    /// them), puts the frames on the bus with the wheels on `road`.
+    pub fn wire(&self, chip: &mut Sh7059, road: &Road) -> Result<(), String> {
+        if let Some(path) = &self.eeprom {
+            let image = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let e = board::Eeprom::new(&image).map_err(|e| format!("{path}: {e}"))?;
+            if e.len() != 4 * board::CHIP_BYTES {
+                return Err(format!(
+                    "{path}: {} bytes; the board has four 93C86, 8192 bytes",
+                    e.len()
+                ));
+            }
+            board::wire_eeproms(chip, &e, board::DEFAULT_LAYOUT);
+        }
+        board::wire_status(chip);
+        let mut others = Periodic::default();
+        for &(frame, ms) in &self.can {
+            others.add(frame, ms, 0);
+        }
+        chip.set_can_source(Box::new(Merged(vec![
+            Box::new(RollingWheels::new(road.clone())),
+            Box::new(others),
+        ])));
+        Ok(())
+    }
+}
+
 /// Options for configuring an ECU scenario run.
 #[derive(Clone, Debug)]
 pub struct ScenarioOptions {
@@ -144,6 +192,7 @@ pub struct ScenarioOptions {
     pub pedal_pct: f64,
     pub gear: u8,
     pub millis: u64,
+    pub car: CarInputs,
 }
 
 impl Default for ScenarioOptions {
@@ -154,6 +203,7 @@ impl Default for ScenarioOptions {
             pedal_pct: 50.0,
             gear: 4, // 4th gear default for dyno / road load
             millis: 400,
+            car: CarInputs::default(),
         }
     }
 }
@@ -165,7 +215,6 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
     let mut chip =
         Sh7059::new(&bytes).map_err(|e| format!("Failed to initialize SH7059 core: {e}"))?;
     let addrs = addrs_for(&bytes)?;
-    board::wire_status(&mut chip);
     // Ignition on. Without it the firmware sees the key off, and its supervisor drops the
     // engine-running flag every few ticks however often this tool sets it.
     chip.adc.input[IGNITION.0] = IGNITION.1;
@@ -194,7 +243,7 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
 
     let road = Road::default();
     road.set(Vehicle::astra(opts.gear).kmh_at(opts.rpm));
-    chip.set_can_source(Box::new(RollingWheels::new(road)));
+    opts.car.wire(&mut chip, &road)?;
 
     let mut m = Machine::new(chip, true);
     let wiring = Wiring {
@@ -241,4 +290,20 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
         boost_kpa: last_boost,
         maf_gs: last_maf,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn car_inputs_take_their_options_and_leave_the_rest() {
+        let mut car = CarInputs::default();
+        assert!(car.option("--eeprom", "e.bin").unwrap());
+        assert!(car.option("--can", "4E9:0102@760").unwrap());
+        assert!(!car.option("--rpm", "2000").unwrap());
+        assert!(car.option("--can", "4E9:01").is_err());
+        assert_eq!(car.eeprom.as_deref(), Some("e.bin"));
+        assert_eq!((car.can.len(), car.can[0].0.id, car.can[0].1), (1, 0x4E9, 760.0));
+    }
 }
