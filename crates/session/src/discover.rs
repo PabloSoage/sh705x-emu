@@ -293,6 +293,39 @@ mod tests {
         assert_eq!(named(0xFFFE_F924), Some("Desired Fuel Rail Pressure"));
         assert_eq!(named(0xFFFE_FC4C), Some("Torque Delivered Signal"));
     }
+
+    /// An A2L checked against the ECU's own answers: with `SH705X_PROFILE` and
+    /// `SH705X_A2L` set, every variable an identifier of the profile was found in is listed
+    /// with what the A2L calls it (`--ignored a2l_against --nocapture`, one line each).
+    #[test]
+    #[ignore]
+    fn a2l_against_a_profile() {
+        let (Ok(path), Ok(a2l)) = (std::env::var("SH705X_PROFILE"), std::env::var("SH705X_A2L"))
+        else {
+            return;
+        };
+        let Some(mut s) = idling() else { return };
+        let profiles = read_profiles(&std::fs::read_to_string(path).unwrap());
+        let p = profiles
+            .iter()
+            .find(|p| p.name.contains("A17DTJ"))
+            .expect("an A17DTJ profile");
+        let a2l = crate::names::read_a2l(&std::fs::read_to_string(a2l).unwrap());
+        let names = s.find_names(Some(p));
+        for (a, n) in &names.vars {
+            if let How::Identifier { pid, sure } = n.how {
+                let in_a2l = a2l
+                    .vars
+                    .get(a)
+                    .map_or("(not in the A2L)", |v| v.text.as_str());
+                eprintln!(
+                    "CROSS\t0x{pid:04X}\t{}\t{}\t0x{a:08X}\t{in_a2l}",
+                    n.text,
+                    if sure { "sure" } else { "one state" }
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
