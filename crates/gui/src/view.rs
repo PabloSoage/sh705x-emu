@@ -132,7 +132,7 @@ pub fn show(ui: &mut egui::Ui, scope: &Scope, set: &mut Settings, now_us: f64) {
                         if ever {
                             "Injector pulses: TO8I–L."
                         } else {
-                            "No injector pulses (TO8I–L): the immobilizer\ncuts injection, and it is not emulated."
+                            "No injector pulses (TO8I–L): the immobilizer cuts\ninjection; its other side is not emulated in this build."
                         }
                     ))
                     .small()

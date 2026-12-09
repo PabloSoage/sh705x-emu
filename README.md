@@ -34,7 +34,7 @@ running.*
 | 2 | Interrupt controller and on-chip peripherals (ATU-II, CMT, WDT, DMAC, SCI, A/D, HCAN) | done for what this firmware uses: INTC, CMT, DMAC, SCI, A/D, HCAN-II, and the ATU-II's input captures (channel 0, and the general registers of channels 3 to 5), tooth channel, one-shot pulses and PWM outputs. The WDT is not modelled: the firmware leaves it stopped at boot |
 | 3 | The Denso board: EEPROM, external chips, pin-to-sensor map | done for what the firmware checks: the four EEPROMs (their order checked), the status chips that watch the output stages, the injector driver on SCI0, the fault lines; 25 of the 32 analog inputs named |
 | 4 | Diagnostics over the emulated CAN bus | done: OBD and GMLAN through an ELM327 on TCP and an emulated Scanmatik SM3 |
-| 5 | Simulated engine | done up to injection: crank and cam wheels, sensors in physical units, the car's other nodes on the bus, plants for the SCV, EGR, fresh air and turbocharger, and the crankshaft on the firmware's torque. Injection stays off: the immobilizer's other side is not emulated, by choice |
+| 5 | Simulated engine | done up to injection: crank and cam wheels, sensors in physical units, the car's other nodes on the bus, plants for the SCV, EGR, fresh air and turbocharger, and the crankshaft on the firmware's torque. The injector outputs are modelled and fire when the firmware may inject; the public build keeps them off, because the immobilizer's other side is not emulated here, by choice |
 | 6 | Validation against a real ECU, with an FPGA-driven bench | half done: the car's recorded diagnostic answers come back from the emulator with the same shape, 108 of 231 byte for byte, the rest differing only in live values and counters (T-6.1). The FPGA bench driving a real ECU (T-6.2) needs an ECU on the bench: not started |
 | 7 | Calibration comparison and map-access tracing | done: setpoints over a speed × pedal grid on the plants, two images compared; the maps looked up in a scenario, named |
 | 8 | The ECU on an FPGA (SH-2 soft core with an SH-2E FPU) | not started: the next hardware project (J-core J2 on the KV260, the FPU in RTL) |
@@ -127,9 +127,13 @@ second, which makes it a reference oracle rather than an emulator.
 - **The board's output monitors:** the status chips the firmware reads on SCI3 and SCI4
   and two fault lines on port J are modelled, so its output stage checks pass: no fault
   is pending at idle, with or without the EEPROM.
-- **Not yet:** the ECU injects nothing while the immobilizer, whose other side is not
-  emulated, keeps it shut; with the car's EEPROM it also raises the idle to 1000 rpm for
-  it (P160D). The swirl flaps are driven open loop and their setpoint stays at 0 for what
+- **Injection, model and build:** the ATU-II models everything the injector outputs
+  need: the corrected angle clock of channel 10, channel 1's compares, and DCNT8 rewritten
+  while a pulse runs (the firmware arms each injector with a long window and writes the
+  real length then). With the firmware allowed to inject, the four outputs TO8I–L fire.
+  This public build does not emulate the immobilizer's other side, by choice, so here it
+  keeps injection shut, and with the car's EEPROM the firmware also raises the idle to
+  1000 rpm for it (P160D). The swirl flaps are driven open loop and their setpoint stays at 0 for what
   the simulated engine asks. What can be modelled without injection is, from the
   firmware's own demands.
 
@@ -270,7 +274,8 @@ is assumed), and strip charts of what the firmware asks for against what the pla
 back: engine speed, EGR asked, position and drive, boost, the VGT and SCV commands and the
 SCV current, rail pressure, fresh air, fuel and torque asked. Under them, the crank and cam
 signals and the one-shot pulses of the ATU-II's channel 8, where the injectors are
-(TO8I–L; they never pulse here: the immobilizer cuts injection). The window goes from 10
+(TO8I–L; in the public build they stay low: the immobilizer, whose other side is not
+emulated here, cuts injection). The window goes from 10
 ms to 20 s; the pointer reads every chart at one instant. Slowed down or a tooth at a time,
 the fast moves show, such as each step of the EGR's drive.
 
