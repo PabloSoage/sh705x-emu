@@ -292,8 +292,26 @@ impl Machine {
                     waiting = self.probe_hit();
                 }
             }
-            if !debugging && !self.cpu.sleeping {
-                // The common case, without the checks `execute` makes for the rest.
+            if !debugging && !probing && !self.cpu.sleeping {
+                // The common case: straight on until the next chip event, the end, sleep or
+                // an interrupt request. Nothing else can change between two instructions:
+                // a request appears only from an event or from a register the CPU writes,
+                // and both show in `pending` before the next instruction.
+                loop {
+                    self.chip.now = self.cpu.cycles;
+                    self.cpu.step(&mut self.chip);
+                    if self.cpu.cycles >= self.chip.next_event {
+                        self.chip.now = self.cpu.cycles;
+                        self.chip.advance();
+                        break;
+                    }
+                    if self.cpu.instructions >= end || self.cpu.sleeping || self.chip.pending.0 != 0
+                    {
+                        break;
+                    }
+                }
+            } else if !debugging && !self.cpu.sleeping {
+                // Probing: one instruction at a time, so the PC is checked before each.
                 self.chip.now = self.cpu.cycles;
                 self.cpu.step(&mut self.chip);
                 if self.cpu.cycles >= self.chip.next_event {

@@ -96,16 +96,19 @@ second, which makes it a reference oracle rather than an emulator.
   byte, the rest are live values, injection, the immobilizer, or counters the EEPROM
   holds from the day it was read.
 - **Speed:** on one thread, with the EEPROM and CAN, the emulated ECU runs faster than
-  real time, and flash is decoded once, with a direct path for flash and RAM accesses.
+  real time. Flash is decoded once, each word with its decoding, so a fetch is one load;
+  flash and RAM accesses take a direct path; and between two chip events the CPU runs
+  straight on, with no per-instruction checks, until an interrupt request, sleep or the
+  end of the run.
   The SH7059 runs at 80 MHz, about 69 M instructions per second of ECU time.
 
   | CPU | Scenario | Times real time | M instructions/s |
   |---|---|---|---|
-  | Ryzen 9 9950X3D | engine stopped | 3.64 | 252 |
-  | Ryzen 9 9950X3D | engine at 800 rpm | 3.50 | 242 |
-  | Ryzen 9 9950X3D | engine at 3000 rpm | 3.31 | 228 |
-  | Ryzen 9 9950X3D | `plant`, closed loop, no EEPROM | 2.89 | – |
-  | i7-10870H (laptop) | engine at 800 rpm | 1.26 to 1.36 | about 90 |
+  | Ryzen 9 9950X3D | engine stopped | 4.66 | 323 |
+  | Ryzen 9 9950X3D | engine at 800 rpm | 4.42 | 305 |
+  | Ryzen 9 9950X3D | engine at 3000 rpm | 4.11 | 283 |
+  | Ryzen 9 9950X3D | `plant`, closed loop, no EEPROM | 3.68 | – |
+  | i7-10870H (laptop), an earlier build | engine at 800 rpm | 1.26 to 1.36 | about 90 |
 
   The Ryzen figures are medians: nine runs of `bench` (five seconds of ECU time each),
   three of `plant` (15 seconds, boot included).

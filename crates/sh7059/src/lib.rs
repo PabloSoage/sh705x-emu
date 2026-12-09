@@ -411,12 +411,15 @@ impl Sh7059 {
     }
 
     /// Writes a byte of the flash image, for a tool changing calibration data: nothing is
-    /// traced or watched, and code already decoded from that address is not decoded
-    /// again. Returns false (and writes nothing) outside the flash.
+    /// traced or watched; the word it falls in is decoded again, so code fetched from
+    /// there sees the change. Returns false (and writes nothing) outside the flash.
     pub fn poke_rom(&mut self, addr: u32, value: u8) -> bool {
         match region(addr) {
             Region::Rom(o) => {
                 self.rom[o] = value;
+                let w = o & !1;
+                self.decoded[w >> 1] =
+                    sh2e::predecode(u16::from_be_bytes([self.rom[w], self.rom[w + 1]]));
                 true
             }
             _ => false,
@@ -870,12 +873,10 @@ impl Bus for Sh7059 {
     /// Instruction fetch with its decoding: from the decoded flash when it is there.
     #[inline(always)]
     fn fetch_decoded(&mut self, addr: u32) -> (u16, sh2e::Decoded) {
-        let a = addr as usize;
-        if a + 1 < ROM_SIZE {
-            (
-                u16::from_be_bytes([self.rom[a], self.rom[a + 1]]),
-                self.decoded[a >> 1],
-            )
+        // The table holds the word with its decoding: one load. An odd address never gets
+        // here (the CPU raises an address error first).
+        if let Some(&d) = self.decoded.get((addr >> 1) as usize) {
+            (d.code, d)
         } else {
             let code = self.read16(addr);
             (code, sh2e::predecode(code))
@@ -892,6 +893,15 @@ mod tests {
         flash[0..4].copy_from_slice(&0x0000_1000u32.to_be_bytes());
         flash[ROM_SIZE - 2..].copy_from_slice(&[0xAB, 0xCD]);
         Sh7059::new(&flash).unwrap()
+    }
+
+    #[test]
+    fn a_poke_into_the_flash_is_fetched_decoded_again() {
+        let mut c = chip();
+        c.poke_rom(0x100, 0xE1); // MOV #0x23,R1
+        c.poke_rom(0x101, 0x23);
+        let (code, d) = c.fetch_decoded(0x100);
+        assert_eq!((code, d), (0xE123, sh2e::predecode(0xE123)));
     }
 
     #[test]

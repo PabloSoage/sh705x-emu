@@ -82,6 +82,8 @@ pub struct Decoded {
     pub op: Op,
     /// Its base cycles and flags, as in [`INFO`].
     info: u8,
+    /// The instruction word itself, so a fetch from a decoded table is one load.
+    pub code: u16,
 }
 
 /// Decodes `code`, for a [`Bus`] that keeps the decoding of code that never changes.
@@ -91,6 +93,7 @@ pub fn predecode(code: u16) -> Decoded {
     Decoded {
         op,
         info: INFO[op as usize],
+        code,
     }
 }
 
@@ -109,7 +112,7 @@ impl Cpu {
             self.raise(bus, vector::CPU_ADDRESS_ERROR, pc);
             return;
         }
-        let (code, Decoded { op, info: i }) = bus.fetch_decoded(pc);
+        let (code, Decoded { op, info: i, .. }) = bus.fetch_decoded(pc);
         self.instructions += 1;
         self.cycles += (i & 0x1F) as u64;
         let next = pc.wrapping_add(2);
@@ -141,7 +144,7 @@ impl Cpu {
     /// Executes the instruction in the delay slot at `slot`, then jumps to `target`.
     /// Returns whether the slot instruction blocks interrupts.
     fn delay_slot<B: Bus>(&mut self, bus: &mut B, slot: u32, target: u32) -> bool {
-        let (code, Decoded { op, info: i }) = bus.fetch_decoded(slot);
+        let (code, Decoded { op, info: i, .. }) = bus.fetch_decoded(slot);
         self.instructions += 1;
         self.cycles += (i & 0x1F) as u64;
         if i & SLOT_ILLEGAL != 0 {
