@@ -1,5 +1,5 @@
 //! A synthetic firmware: a small SH-2E program written for this test, so the whole chip
-//! (CPU, vectors, interrupt controller, timers, DMA, A/D) is exercised in CI without a
+//! (CPU, vectors, interrupt controller, timers, DMA, A/D, CAN, SCI, ATU-II captures) is exercised in CI without a
 //! real dump. Each check writes its result to a byte of RAM (1 = passed); the test reads
 //! them back.
 //!
@@ -17,15 +17,17 @@ const TICKS: u32 = 0xFFFF_A010;
 const DMA_SRC: u32 = 0xFFFF_A100;
 const DMA_DST: u32 = 0xFFFF_A200;
 /// The checks, by result byte.
-const CHECKS: [&str; 6] = [
+const CHECKS: [&str; 8] = [
     "reset vectors",
     "CMT interrupts wake SLEEP",
     "DMA memory to memory",
     "A/D single conversion",
     "HCAN0 transmits a mailbox",
+    "SCI3 synchronous exchange",
+    "ATU-II TI0A input captures",
     "done",
 ];
-const DONE: u32 = 5;
+const DONE: u32 = 7;
 /// The frame the program sends on HCAN0: an OBD request for the engine speed.
 const CAN_ID: u32 = 0x7E0;
 const CAN_DATA: [u8; 3] = [0x02, 0x01, 0x0C];
@@ -35,6 +37,13 @@ const CMT_HANDLER: u32 = 0x1800;
 const CMTI0_VECTOR: u32 = 188;
 const STACK: u32 = 0xFFFF_BFA0;
 const AN0_INPUT: u16 = 0x155;
+/// The byte the program sends on SCI3, and the one the peer shifts back.
+const SCI_TX: u8 = 0xA5;
+const SCI_RX: u8 = 0x5A;
+/// The two rising edges on TI0A, in CPU cycles: TCNT0 at Pφ (4 cycles a count) must
+/// capture them `CAPTURE_GAP / 4` counts apart.
+const EDGE0: u64 = 1_000_000;
+const CAPTURE_GAP: u64 = 40_000;
 
 /// A minimal assembler: instruction words from an origin, labels and branch fix-ups.
 struct Asm {
@@ -101,6 +110,9 @@ impl Asm {
     }
     fn mov_l_load(&mut self, m: u16, n: u16) {
         self.op(0x6002 | n << 8 | m << 4);
+    }
+    fn sub(&mut self, m: u16, n: u16) {
+        self.op(0x3008 | n << 8 | m << 4); // SUB Rm,Rn: Rn -= Rm
     }
     fn cmp_eq(&mut self, m: u16, n: u16) {
         self.op(0x3000 | n << 8 | m << 4);
@@ -284,6 +296,67 @@ fn program() -> Vec<u8> {
     a.bt("can_wait");
     a.pass(4);
 
+    // 5: SCI3, clocked synchronous at BRR 4: one byte out, the peer's byte in RDR.
+    a.li(1, 0xFFFF_F018); // SMR3: synchronous, Pφ
+    a.li(0, 0x80);
+    a.mov_b_store(0, 1);
+    a.li(1, 0xFFFF_F019); // BRR3
+    a.li(0, 4);
+    a.mov_b_store(0, 1);
+    a.li(1, 0xFFFF_F01A); // SCR3: TE, RE
+    a.li(0, 0x30);
+    a.mov_b_store(0, 1);
+    a.li(1, 0xFFFF_F01B); // TDR3
+    a.li(0, SCI_TX as u32);
+    a.mov_b_store(0, 1);
+    a.li(1, 0xFFFF_F01C); // SSR3: clear TDRE to send
+    a.mov_b_load(1, 0);
+    a.and_r0(0x7F);
+    a.mov_b_store(0, 1);
+    a.label("sci_wait");
+    a.mov_b_load(1, 0);
+    a.tst_r0(0x40); // RDRF
+    a.bt("sci_wait");
+    a.li(1, 0xFFFF_F01D); // RDR3
+    a.mov_b_load(1, 0);
+    a.li(2, SCI_RX as u32);
+    a.cmp_eq(2, 0);
+    a.bf("no_sci");
+    a.pass(5);
+    a.label("no_sci");
+
+    // 6: ATU-II channel 0: TCNT0 at Pφ, TI0A captures rising edges into ICR0A. Two
+    // captures, ICF0A cleared in between; their difference is the edge interval.
+    a.li(1, 0xFFFF_F404); // PSCR1 = 0: φ' = Pφ
+    a.li(0, 0);
+    a.mov_b_store(0, 1);
+    a.li(1, 0xFFFF_F42A); // TIOR0: IO0A = 01, rising edge
+    a.li(0, 1);
+    a.mov_b_store(0, 1);
+    a.li(1, 0xFFFF_F401); // TSTR1: STR0
+    a.li(0, 1);
+    a.mov_b_store(0, 1);
+    a.li(1, 0xFFFF_F42C); // TSR0
+    a.li(3, 0xFFFF_F434); // ICR0A
+    a.label("icf_wait1");
+    a.mov_w_load(1, 0);
+    a.tst_r0(1); // ICF0A
+    a.bt("icf_wait1");
+    a.mov_l_load(3, 4);
+    a.and_r0(0xFE); // clear ICF0A
+    a.mov_w_store(0, 1);
+    a.label("icf_wait2");
+    a.mov_w_load(1, 0);
+    a.tst_r0(1);
+    a.bt("icf_wait2");
+    a.mov_l_load(3, 5);
+    a.sub(4, 5);
+    a.li(2, (CAPTURE_GAP / 4) as u32);
+    a.cmp_eq(2, 5);
+    a.bf("no_capture");
+    a.pass(6);
+    a.label("no_capture");
+
     a.pass(DONE);
     a.label("end");
     a.bra("end");
@@ -321,8 +394,17 @@ fn program() -> Vec<u8> {
 fn the_synthetic_firmware_passes_every_check() {
     let mut chip = Sh7059::new(&program()).unwrap();
     chip.adc.input[0] = AN0_INPUT;
+    chip.sci.ch[3].peer = Box::new(sh7059::sci::Fixed(SCI_RX));
+    let edge = |at| sh7059::pins::Edge {
+        at,
+        pin: sh7059::pins::Pin::Ti0(0),
+        high: true,
+    };
+    chip.set_stimulus(Box::new(sh7059::pins::Script(
+        [edge(EDGE0), edge(EDGE0 + CAPTURE_GAP)].into(),
+    )));
     let mut m = Machine::new(chip, true);
-    m.run(2_000_000);
+    m.run(3_000_000);
     let failed: Vec<&str> = CHECKS
         .iter()
         .enumerate()
@@ -340,4 +422,6 @@ fn the_synthetic_firmware_passes_every_check() {
     let f = sent[0];
     assert_eq!((f.id, f.extended, f.remote), (CAN_ID, false, false));
     assert_eq!(&f.data[..f.dlc as usize], &CAN_DATA);
+    assert_eq!(m.chip.sci.ch[3].sent, [SCI_TX]);
+    assert_eq!(m.chip.atu.captures, 2);
 }
