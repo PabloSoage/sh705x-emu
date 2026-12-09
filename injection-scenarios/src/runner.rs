@@ -130,6 +130,10 @@ pub struct ScenarioResult {
     pub vgt_duty_pct: f64,
     pub scv_current_ma: f64,
     pub egr_position_pct: f64,
+    /// Manifold pressure the turbo plant gives, kPa.
+    pub boost_kpa: f64,
+    /// Fresh air the air plant gives (and the MAF reports), g/s.
+    pub maf_gs: f64,
 }
 
 /// Options for configuring an ECU scenario run.
@@ -204,6 +208,7 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
     let mut last_vgt = 0.0;
     let mut last_scv_ma = 0.0;
     let mut last_egr = 0.0;
+    let (mut last_boost, mut last_maf) = (0.0, 0.0);
 
     for _ in 0..opts.millis {
         m.run(1000 * bridge::link::CYCLES_PER_US);
@@ -213,6 +218,8 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
         last_vgt = st.vgt_duty.unwrap_or(0.0) * 100.0;
         last_scv_ma = st.scv_ma;
         last_egr = st.egr;
+        last_boost = st.boost;
+        last_maf = st.maf;
     }
 
     Ok(ScenarioResult {
@@ -231,5 +238,7 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
         vgt_duty_pct: last_vgt,
         scv_current_ma: last_scv_ma,
         egr_position_pct: last_egr,
+        boost_kpa: last_boost,
+        maf_gs: last_maf,
     })
 }

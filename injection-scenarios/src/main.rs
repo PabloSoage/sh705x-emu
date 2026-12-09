@@ -250,6 +250,8 @@ fn print_scenario_result(res: &runner::ScenarioResult) {
     println!("VGT Vane Duty Cycle:    {:.1}%", res.vgt_duty_pct);
     println!("SCV Pump Current:       {:.0} mA", res.scv_current_ma);
     println!("EGR Valve Position:     {:.1}%", res.egr_position_pct);
+    println!("Boost (turbo plant):    {:.1} kPa", res.boost_kpa);
+    println!("Fresh Air (air plant):  {:.1} g/s", res.maf_gs);
     println!("---------------------------------");
     let p_kw = res.delivered_trq_nm * res.rpm * std::f64::consts::PI / 30000.0;
     println!(
