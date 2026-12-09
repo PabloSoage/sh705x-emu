@@ -70,7 +70,7 @@ fn summary(out: &str) -> [f64; 9] {
 #[test]
 fn the_engine_idles_where_the_car_does() {
     let Ok(flash) = std::env::var("SH705X_FLASH") else {
-        eprintln!("SH705X_FLASH not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     let args: Vec<String> = ["plant", "--flash", &flash, "--millis", "10000"]
@@ -95,7 +95,7 @@ fn with_the_cars_eeprom_the_immobiliser_check_raises_the_idle() {
         std::env::var("SH705X_FLASH"),
         std::env::var("SH705X_EEPROM"),
     ) else {
-        eprintln!("SH705X_FLASH or SH705X_EEPROM not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     let args: Vec<String> = [
@@ -115,7 +115,7 @@ fn with_the_cars_eeprom_the_immobiliser_check_raises_the_idle() {
 #[test]
 fn in_neutral_the_pedal_revs_it_to_the_limit() {
     let Ok(flash) = std::env::var("SH705X_FLASH") else {
-        eprintln!("SH705X_FLASH not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     let args: Vec<String> = [
@@ -135,7 +135,7 @@ fn in_neutral_the_pedal_revs_it_to_the_limit() {
 #[test]
 fn in_gear_the_pedal_accelerates_the_car() {
     let Ok(flash) = std::env::var("SH705X_FLASH") else {
-        eprintln!("SH705X_FLASH not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     let args: Vec<String> = [

@@ -1,6 +1,8 @@
 # Format, lints and tests on every push to main and every pull request.
 # Tests that need a real dump (SH705X_FLASH, SH705X_EEPROM) skip themselves here: no dump
-# ever goes to GitHub. The README screenshots test is ignored and is not run.
+# ever goes to GitHub. Each prints "SKIPPED (needs a local dump) file:line" when it does, and
+# the job summary counts them, so a green run says how much of it did not run. The README
+# screenshots test is ignored and is not run.
 name: CI
 
 on:
@@ -25,7 +27,23 @@ jobs:
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --show-output 2>&1 | tee test.log
+      - name: What did not run
+        if: always()
+        shell: bash
+        run: |
+          skipped=$(grep -o 'SKIPPED (needs a local dump) [^ ]*' test.log | sort -u)
+          n=$(printf '%s' "$skipped" | grep -c . || true)
+          ignored=$(grep -oE '[0-9]+ ignored' test.log | awk '{s += $1} END {print s + 0}')
+          {
+            echo "### Tests: $n skipped for want of a dump, $ignored ignored"
+            echo
+            echo "They pass in this run without having run: they need SH705X_FLASH (and some SH705X_EEPROM) on a local machine."
+            echo
+            printf '%s\n' "$skipped" | sed 's/^SKIPPED (needs a local dump) /- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$n tests skipped for want of a dump, $ignored ignored"
 
   # The Android app: its Kotlin, resources and JVM unit tests. -Psh705x.rust=false: no NDK or
   # cargo-ndk on the runner; the native side (crates/android) is built and tested by `check`.

@@ -12,7 +12,7 @@ fn the_ecu_answers_obd_and_gmlan_requests() {
         std::env::var("SH705X_FLASH"),
         std::env::var("SH705X_EEPROM"),
     ) else {
-        eprintln!("SH705X_FLASH or SH705X_EEPROM not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     let args: Vec<String> = [
@@ -63,7 +63,7 @@ fn the_ecu_sees_the_engine_turn() {
         std::env::var("SH705X_FLASH"),
         std::env::var("SH705X_EEPROM"),
     ) else {
-        eprintln!("SH705X_FLASH or SH705X_EEPROM not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     let args: Vec<String> = [
@@ -84,7 +84,7 @@ fn the_engine_speed_holds_steady() {
         std::env::var("SH705X_FLASH"),
         std::env::var("SH705X_EEPROM"),
     ) else {
-        eprintln!("SH705X_FLASH or SH705X_EEPROM not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     // Twenty readings in a row at 1000 rpm: with a cam wheel the firmware does not keep
@@ -112,7 +112,7 @@ fn the_ecu_reads_the_sensors_as_set() {
         std::env::var("SH705X_FLASH"),
         std::env::var("SH705X_EEPROM"),
     ) else {
-        eprintln!("SH705X_FLASH or SH705X_EEPROM not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     let args: Vec<String> = [
@@ -160,7 +160,7 @@ fn the_ecu_reads_the_sensors_as_set() {
 #[test]
 fn no_fault_is_pending_at_idle() {
     let Ok(flash) = std::env::var("SH705X_FLASH") else {
-        eprintln!("SH705X_FLASH not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     // Seven seconds idling, with and without the car's EEPROM: the board's status chips
@@ -193,7 +193,7 @@ fn no_fault_is_pending_at_idle() {
 #[test]
 fn a_status_chip_reporting_a_fault_sets_its_code() {
     let Ok(flash) = std::env::var("SH705X_FLASH") else {
-        eprintln!("SH705X_FLASH not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     // Every bit of the SCI4 chip on PD6 at fault: the throttle motor's P2103.

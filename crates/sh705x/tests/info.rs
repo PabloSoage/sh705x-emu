@@ -96,7 +96,7 @@ fn rejects_wrong_sizes() {
 #[test]
 fn a_real_dump_passes_the_checks() {
     let Ok(path) = std::env::var("SH705X_FLASH") else {
-        eprintln!("SH705X_FLASH not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     let eeprom = std::env::var("SH705X_EEPROM").ok().map(PathBuf::from);

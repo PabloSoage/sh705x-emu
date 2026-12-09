@@ -44,7 +44,7 @@ fn an_image_against_itself_differs_nowhere() {
         std::env::var("SH705X_FLASH"),
         std::env::var("SH705X_EEPROM"),
     ) else {
-        eprintln!("SH705X_FLASH or SH705X_EEPROM not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     let args: Vec<String> = [
@@ -134,7 +134,7 @@ fn replay_drives_a_dump() {
         std::env::var("SH705X_FLASH"),
         std::env::var("SH705X_EEPROM"),
     ) else {
-        eprintln!("SH705X_FLASH or SH705X_EEPROM not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     // An idle cell and one under load (route 72), written where the test can read them

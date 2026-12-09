@@ -291,6 +291,7 @@ mod tests {
     #[test]
     fn the_boost_target_site_reads_as_by_hand() {
         let Ok(p) = std::env::var("SH705X_FLASH") else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
             return;
         };
         let f = std::fs::read(p).unwrap();

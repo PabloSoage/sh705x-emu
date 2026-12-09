@@ -763,7 +763,10 @@ mod tests {
 
     #[test]
     fn the_astra_catalog_surfaces_more_than_the_firmware_reads() {
-        let Some(f) = flash() else { return };
+        let Some(f) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let found = catalog(&f);
         let total = found.len();
         let refd = found.iter().filter(|f| f.referenced).count();
@@ -804,7 +807,10 @@ mod tests {
 
     #[test]
     fn the_astra_masters_are_found_in_its_flash() {
-        let Some(f) = flash() else { return };
+        let Some(f) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let m = find_masters(&f);
         // The ones the map catalogue's tools found in Ghidra (resultados fase 7).
         assert_eq!(m.d3, Some(0x7128), "{m:x?}");
@@ -813,7 +819,10 @@ mod tests {
 
     #[test]
     fn at_idle_the_lookups_match_the_decoded_maps() {
-        let Some(f) = flash() else { return };
+        let Some(f) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let mut m = crate::machine(&f, None, board::DEFAULT_LAYOUT).unwrap();
         let engine = crate::Engine::idle();
         engine.apply(&mut m);
@@ -838,7 +847,10 @@ mod tests {
     #[test]
     fn the_variables_the_sites_name_hold_the_inputs_the_firmware_passes() {
         use crate::sites::{Source, read};
-        let Some(f) = flash() else { return };
+        let Some(f) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let mut m = crate::machine(&f, None, board::DEFAULT_LAYOUT).unwrap();
         crate::Engine::idle().apply(&mut m);
         let masters = find_masters(&f);
@@ -884,7 +896,10 @@ mod tests {
 
     #[test]
     fn a_map_break_stops_at_that_map_and_passes_the_others() {
-        let Some(f) = flash() else { return };
+        let Some(f) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let mut m = crate::machine(&f, None, board::DEFAULT_LAYOUT).unwrap();
         let engine = crate::Engine::idle();
         engine.apply(&mut m);

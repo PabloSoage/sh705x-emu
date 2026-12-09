@@ -587,13 +587,15 @@ cargo fmt --all --check
 ```
 
 Tests that need a real dump read it from `SH705X_FLASH` (and `SH705X_EEPROM`) and are
-skipped when those are not set.
+skipped when those are not set. A skipped test still counts as passed, so each one prints
+`SKIPPED (needs a local dump) file:line`; `cargo test -- --show-output` lists them.
 
 CI (`.github/workflows/ci.yml`) runs those three on Ubuntu, with the latest stable Rust,
 on every push to `main` and every pull request, and builds the Android app and runs its
 unit tests (without the native side, which the Rust job already covers). No dump is given
-to it, so the tests that need one skip themselves there; run them locally with the dumps
-before pushing. A tag `v*` builds the Windows programs, checks that they need no Visual C++
+to it, so the tests that need one skip themselves there, and the job summary says how many
+(37 today, and 6 ignored) and which: what is green there is everything else. Run them
+locally with the dumps before pushing. A tag `v*` builds the Windows programs, checks that they need no Visual C++
 runtime (`.cargo/config.toml` links it in) and puts them on a draft release
 (`.github/workflows/release.yml`), where the signed Android APKs are added by hand.
 

@@ -59,7 +59,7 @@ fn summary(out: &str) -> [f64; 7] {
 #[test]
 fn the_loops_close_against_the_firmware() {
     let Ok(flash) = std::env::var("SH705X_FLASH") else {
-        eprintln!("SH705X_FLASH not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     // With and without the car's EEPROM: the board's status chips pass the output checks

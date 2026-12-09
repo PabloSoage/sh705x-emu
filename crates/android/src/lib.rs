@@ -417,7 +417,10 @@ mod tests {
 
     #[test]
     fn it_idles_on_its_torque_and_frames_the_history() {
-        let Some(img) = flash() else { return };
+        let Some(img) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let live = Live::open(&img, None).unwrap();
         live.send(Order::Preset(true));
         live.send(Order::Plants(PlantMode::Turning));
@@ -453,7 +456,10 @@ mod tests {
 
     #[test]
     fn the_maps_read_as_the_app_lays_them_out() {
-        let Some(img) = flash() else { return };
+        let Some(img) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let live = Live::open(&img, None).unwrap();
         live.send(Order::Preset(true));
         live.send(Order::TraceMaps(true));

@@ -1086,7 +1086,10 @@ mod tests {
     #[test]
     fn on_its_torque_the_engine_idles() {
         // Six seconds of ECU time: the idle governor has settled on the simulated engine.
-        let Some((app, t)) = idling(6) else { return };
+        let Some((app, t)) = idling(6) else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let p = app.shared.lock().unwrap().plant.expect("the plants run");
         assert!((p.rpm - 750.0).abs() < 15.0, "{p:?}");
         assert!((p.torque - 12.0).abs() < 3.0, "{p:?}");
@@ -1100,6 +1103,7 @@ mod tests {
         // new map's values, and the map shown is the new one.
         const BOOST: u32 = 0x9DADC;
         let Some((mut app, t)) = idling(2) else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
             return;
         };
         app.send(Cmd::TraceMaps(true));
@@ -1274,6 +1278,7 @@ mod tests {
     #[test]
     fn the_plugins_window_draws() {
         let Some((app, t)) = with_a_plugin() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
             return;
         };
         let st = app.shared.lock().unwrap().plugins[0].clone();

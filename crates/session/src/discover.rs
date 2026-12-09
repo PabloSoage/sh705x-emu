@@ -254,7 +254,10 @@ mod tests {
 
     #[test]
     fn the_sensors_are_found_in_ram() {
-        let Some(mut s) = idling() else { return };
+        let Some(mut s) = idling() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let names = s.find_names(None);
         let sensors: std::collections::BTreeSet<&str> =
             names.vars.values().map(|n| n.text.as_str()).collect();
@@ -269,6 +272,7 @@ mod tests {
     #[test]
     fn a_profile_names_the_variables_it_reads() {
         let Ok(path) = std::env::var("SH705X_PROFILE") else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
             return;
         };
         let Some(mut s) = idling() else { return };
@@ -335,6 +339,7 @@ mod after {
     #[test]
     fn naming_leaves_the_engine_as_it_was() {
         let Ok(path) = std::env::var("SH705X_FLASH") else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
             return;
         };
         let f = std::fs::read(path).unwrap();

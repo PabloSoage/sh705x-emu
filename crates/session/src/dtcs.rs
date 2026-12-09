@@ -840,7 +840,10 @@ mod tests {
     /// the code has none.
     #[test]
     fn the_layout_is_found_from_the_code() {
-        let Some(mut f) = flash() else { return };
+        let Some(mut f) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         assert_eq!(discover(&f), Some(ASTRA_LAYOUT));
         for k in (0..202).step_by(2) {
             for t in [ASTRA_LAYOUT.enable[0], ASTRA_LAYOUT.enable[2]] {
@@ -857,7 +860,10 @@ mod tests {
     /// The Astra's conditions: P0101 lists 1 and 2, and P2455 the one 65 codes share.
     #[test]
     fn the_astra_conditions() {
-        let Some(f) = flash() else { return };
+        let Some(f) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let t = read_table(&f, &ASTRA_LAYOUT);
         assert_eq!(t[2].code(), "P0101");
         assert_eq!(t[2].conditions, [1, 2]);
@@ -873,7 +879,10 @@ mod tests {
     /// Condition 0 needs the battery between 10 and 16 V: at 9.5 V it is never met.
     #[test]
     fn condition_0_needs_the_battery() {
-        let Some(f) = flash() else { return };
+        let Some(f) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let mut m = crate::machine(&f, None, board::DEFAULT_LAYOUT).unwrap();
         crate::Engine::idle().apply(&mut m);
         let mut s = crate::Session::new(m, crate::Engine::idle());
@@ -893,7 +902,10 @@ mod tests {
     /// resultados fase 9), and the reports found where fase 9 found them.
     #[test]
     fn the_astra_table_and_its_reports() {
-        let Some(f) = flash() else { return };
+        let Some(f) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let t = read_table(&f, &ASTRA_LAYOUT);
         assert_eq!(t.len(), 202);
         assert_eq!(t[0x6F].code(), "P060E");
@@ -921,7 +933,10 @@ mod tests {
     /// fails at idle, but the ECU does not count it: its condition 1 is not met.
     #[test]
     fn a_provoked_fault_is_seen_tested_reported_and_stopped_at() {
-        let Some(f) = flash() else { return };
+        let Some(f) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
         let mut m = crate::machine(&f, None, board::DEFAULT_LAYOUT).unwrap();
         crate::Engine::idle().apply(&mut m);
         let mut s = crate::Session::new(m, crate::Engine::idle());

@@ -674,6 +674,7 @@ mod tests {
             .ok()
             .and_then(|p| std::fs::read(p).ok())
         else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
             return;
         };
         let cruise = |kmh: f64| {
@@ -731,6 +732,7 @@ mod tests {
             read("SH705X_EEPROM"),
             read("SH705X_PLUGIN"),
         ) else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
             return;
         };
         let (codes, _) = alone(&f, &e, None);

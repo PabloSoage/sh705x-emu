@@ -325,6 +325,7 @@ mod tests {
     #[test]
     fn the_astra_pins_at_idle() {
         let Ok(p) = std::env::var("SH705X_FLASH") else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
             return;
         };
         let f = std::fs::read(p).unwrap();

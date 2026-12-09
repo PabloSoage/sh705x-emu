@@ -53,7 +53,7 @@ fn the_firmware_looks_up_its_maps() {
         std::env::var("SH705X_FLASH"),
         std::env::var("SH705X_EEPROM"),
     ) else {
-        eprintln!("SH705X_FLASH or SH705X_EEPROM not set: skipped");
+        eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
         return;
     };
     let args: Vec<String> = [
