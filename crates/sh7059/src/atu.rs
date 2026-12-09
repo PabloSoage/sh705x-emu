@@ -519,14 +519,14 @@ impl Atu {
         // A running channel 8 down-counter can be rewritten during the count (11.1.1): it
         // counts down from the new value from now. H'0000 stops it at the next count, when
         // it underflows (figure 11.70).
-        for k in 0..16 {
+        for (k, shot) in self.one_shot.iter_mut().enumerate() {
             let dcnt = DCNT8 + 2 * k as u32;
             if dcnt < addr + n
                 && addr < dcnt + 2
-                && let Some((_, cpc, _)) = self.one_shot[k]
+                && let Some((_, cpc, _)) = *shot
             {
                 let v = r16(io, dcnt);
-                self.one_shot[k] = Some((now, cpc, v.max(1)));
+                *shot = Some((now, cpc, v.max(1)));
             }
         }
         // A counter written by software takes the new value from now.
