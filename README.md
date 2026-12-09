@@ -346,7 +346,7 @@ chosen for editing.*
 
 *The Astra's flash as this project has mapped it, one pixel per 64 bytes. The code the
 emulator ran (idle, motorway in 6th, full load, a cold start in town, 190 km/h and an
-after-run with the key off) fills 238 of the 574 KiB of code and constants. The 915 maps
+after-run with the key off) fills 247 of the 574 KiB of code and constants. The 915 maps
 take 20 KiB of descriptors, 78 KiB of axes and 288 KiB of tables; 19 KiB of those tables
 sit behind a condition that never held in any situation the emulator was put in.*
 
