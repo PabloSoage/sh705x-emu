@@ -2,13 +2,46 @@
 //!
 //! A four-stroke engine draws its displacement every two revolutions; the air's density
 //! at the manifold's pressure and temperature, times a volumetric efficiency, gives the
-//! mass. The A17DTJ displaces 1686 cm³ [CIT]; the efficiency is taken as 0.85 for the
-//! whole range [SUP].
+//! mass. The A17DTJ displaces 1686 cm³ [CIT]. The efficiency is 0.85 up to 120 kPa [SUP]
+//! (what the air plant was checked with against the car, at all loads: phase 22), and from
+//! 180 kPa on the car's own by engine speed ([`VE_BOOSTED`]), linearly between.
 
 /// Displacement, m³.
 pub const DISPLACEMENT: f64 = 1686e-6;
-/// Volumetric efficiency [SUP].
+/// Volumetric efficiency without boost [SUP].
 pub const VOLUMETRIC_EFFICIENCY: f64 = 0.85;
+/// Volumetric efficiency with 180 kPa of boost or more, by engine speed: the median of
+/// MAF / (displacement · rpm/120 · ρ) with the EGR shut (under 2 %), ρ from the boost sensor
+/// and the intake air temperature, on scanmatik-bench route 72; 250 rpm bins with 100
+/// samples or more [DER]. Route 73 gives the same to 4 % from 1500 to 2000 rpm.
+pub const VE_BOOSTED: [(f64, f64); 8] = [
+    (1500.0, 0.927),
+    (1750.0, 0.884),
+    (2000.0, 0.835),
+    (2250.0, 0.835),
+    (3250.0, 0.811),
+    (3500.0, 0.792),
+    (3750.0, 0.773),
+    (4000.0, 0.751),
+];
+/// Where the boosted efficiency starts to count, and where it is all of it, kPa.
+const BOOST_FROM: (f64, f64) = (120.0, 180.0);
+
+/// The volumetric efficiency at `rpm` with the manifold at `kpa`.
+pub fn volumetric_efficiency(rpm: f64, kpa: f64) -> f64 {
+    let t = VE_BOOSTED;
+    let k = t.partition_point(|&(r, _)| r <= rpm);
+    let boosted = if k == 0 {
+        t[0].1
+    } else if k == t.len() {
+        t[k - 1].1
+    } else {
+        let ((r0, v0), (r1, v1)) = (t[k - 1], t[k]);
+        v0 + (v1 - v0) * (rpm - r0) / (r1 - r0)
+    };
+    let w = ((kpa - BOOST_FROM.0) / (BOOST_FROM.1 - BOOST_FROM.0)).clamp(0.0, 1.0);
+    VOLUMETRIC_EFFICIENCY + (boosted - VOLUMETRIC_EFFICIENCY) * w
+}
 /// Specific gas constant of dry air, J/(kg·K).
 const R_AIR: f64 = 287.05;
 
@@ -16,7 +49,7 @@ const R_AIR: f64 = 287.05;
 pub fn maf_g_per_s(rpm: f64, kpa: f64, deg_c: f64) -> f64 {
     let density = kpa * 1000.0 / (R_AIR * (deg_c + 273.15));
     let volume = DISPLACEMENT * rpm.max(0.0) / 120.0;
-    volume * density * VOLUMETRIC_EFFICIENCY * 1000.0
+    volume * density * volumetric_efficiency(rpm, kpa) * 1000.0
 }
 
 /// The share of the charge that is exhaust gas with the EGR valve `egr_pct` % open:
@@ -46,9 +79,23 @@ mod tests {
         // third of its intake being exhaust gas through the EGR).
         let idle = maf_g_per_s(750.0, 98.0, 26.0);
         assert!((idle - 10.2).abs() < 0.2, "{idle}");
-        // Twice the speed, twice the air; twice the pressure, twice the air.
+        // Without boost, twice the speed is twice the air, and the pressure counts as is.
         assert!((maf_g_per_s(1500.0, 98.0, 26.0) - 2.0 * idle).abs() < 1e-9);
-        assert!((maf_g_per_s(750.0, 196.0, 26.0) - 2.0 * idle).abs() < 1e-9);
+        assert!((maf_g_per_s(750.0, 117.6, 26.0) - 1.2 * idle).abs() < 1e-9);
+    }
+
+    #[test]
+    fn with_boost_the_efficiency_is_the_cars() {
+        assert_eq!(volumetric_efficiency(2000.0, 100.0), VOLUMETRIC_EFFICIENCY);
+        assert!((volumetric_efficiency(2000.0, 200.0) - 0.835).abs() < 1e-12);
+        assert!((volumetric_efficiency(1000.0, 250.0) - 0.927).abs() < 1e-12, "held below");
+        assert!((volumetric_efficiency(5000.0, 250.0) - 0.751).abs() < 1e-12, "held above");
+        // Halfway between the two pressures, halfway between the two efficiencies.
+        let mid = volumetric_efficiency(1500.0, 150.0);
+        assert!((mid - (0.85 + 0.927) / 2.0).abs() < 1e-12, "{mid}");
+        // 2750 rpm lies between 2250 and 3250.
+        let v = volumetric_efficiency(2750.0, 200.0);
+        assert!((v - (0.835 + 0.811) / 2.0).abs() < 1e-12, "{v}");
         assert_eq!(maf_g_per_s(0.0, 98.0, 26.0), 0.0);
     }
 

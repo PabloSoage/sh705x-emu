@@ -33,6 +33,11 @@ pub struct AccelOptions {
     pub mass_kg: Option<f64>,
     pub c_rr: Option<f64>,
     pub cd_a: Option<f64>,
+    /// Intake air temperature, °C: the sensor the firmware reads and the air plant's
+    /// manifold temperature.
+    pub intake_c: f64,
+    /// Other sensors, `key=value` in physical units (engine::sensors).
+    pub sensors: Vec<String>,
 }
 
 /// The pedal at `t`, linear between the samples, held past the ends.
@@ -80,7 +85,13 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
     let mut chip = Sh7059::new(&bytes).map_err(|e| format!("{}: {e}", o.flash))?;
     board::wire_status(&mut chip);
     chip.adc.input[IGNITION.0] = IGNITION.1;
-    for (c, v) in Sensors::idle().codes() {
+    let mut sensors = Sensors::idle();
+    sensors.set("intake", o.intake_c)?;
+    for kv in &o.sensors {
+        let (k, v) = engine::sensors::parse(kv)?;
+        sensors.set(k, v)?;
+    }
+    for (c, v) in sensors.codes() {
         chip.adc.input[c] = v;
     }
     let (p1, p2) = (
@@ -118,7 +129,7 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
         rail_asked_at: Some(addrs.rail_pressure_desired),
         ..ASTRA
     };
-    let mut plants = Plants::new(wiring, o.rpm, Some(Crank::new(o.rpm)), 100.0, 30.0);
+    let mut plants = Plants::new(wiring, o.rpm, Some(Crank::new(o.rpm)), 100.0, o.intake_c);
     plants.vehicle = Some(vehicle);
     plants.road = Some(road);
     plants.held = true;
