@@ -304,6 +304,9 @@ mod tests {
         assert!(!car.option("--rpm", "2000").unwrap());
         assert!(car.option("--can", "4E9:01").is_err());
         assert_eq!(car.eeprom.as_deref(), Some("e.bin"));
-        assert_eq!((car.can.len(), car.can[0].0.id, car.can[0].1), (1, 0x4E9, 760.0));
+        assert_eq!(
+            (car.can.len(), car.can[0].0.id, car.can[0].1),
+            (1, 0x4E9, 760.0)
+        );
     }
 }

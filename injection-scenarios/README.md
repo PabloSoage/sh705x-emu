@@ -65,6 +65,9 @@ codes to set, so there the two change the torque by 10.5 N·m at most (a full-pe
 1500–3500 rpm in 4th) [MED].
 
 `--watch ADDR` adds a column with the f32 at that RAM address (`ADDR:u8` for a byte).
+`--follow t,rpm,kmh.csv` makes the crank and the road follow a recording instead of the
+firmware's torque, for transients with the clutch or a gear change, which the drive train
+model does not cover; `--every MS` sets the output step (100 ms).
 
 ## What it reports
 

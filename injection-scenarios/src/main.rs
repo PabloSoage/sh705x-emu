@@ -10,7 +10,7 @@ mod dyno;
 mod grid;
 mod runner;
 
-use accel::{read_pedal, run_accel, AccelOptions, Watch};
+use accel::{read_follow, read_pedal, run_accel, AccelOptions, Watch};
 use dyno::{run_dyno, DynoOptions};
 use grid::{run_grid, GridOptions};
 use runner::{run_scenario, CarInputs, ScenarioOptions};
@@ -28,6 +28,7 @@ Usage:
   injection-scenarios accel    [--flash <path>] --gear <1-6> --rpm <start rpm> --pedal-csv <t,pedal.csv> [--warm <s>]
                                [--mass <kg>] [--crr <c>] [--cda <m2>] [--intake <degC, 30>]
                                [--sensor <key=value>]... [--watch <hex RAM address>[:u8]]...
+                               [--follow <t,rpm,kmh.csv>] [--every <ms, 100>]
   All four also take [--eeprom <8 KB dump>] [--can <ID:DATA@MS>]...
 
 accel plays a pedal against time (CSV with a header, t in s and pedal travel in %) with
@@ -199,6 +200,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sensors: Vec::new(),
                 watch: Vec::new(),
                 car: CarInputs::default(),
+                follow: None,
+                every_ms: 100,
             };
             let mut i = 2;
             while i < args.len() {
@@ -221,6 +224,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         o.intake_c = v.parse().map_err(|_| format!("bad --intake '{v}'"))?
                     }
                     "--cda" => o.cd_a = Some(v.parse().map_err(|_| format!("bad --cda '{v}'"))?),
+                    "--follow" => {
+                        o.follow = Some(read_follow(
+                            &std::fs::read_to_string(&v).map_err(|e| format!("{v}: {e}"))?,
+                        )?)
+                    }
+                    "--every" => {
+                        o.every_ms = v.parse().map_err(|_| format!("bad --every '{v}'"))?
+                    }
                     "--pedal-csv" => {
                         o.pedal = read_pedal(
                             &std::fs::read_to_string(&v).map_err(|e| format!("{v}: {e}"))?,

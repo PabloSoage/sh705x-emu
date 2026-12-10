@@ -42,6 +42,52 @@ pub struct AccelOptions {
     pub car: CarInputs,
     /// RAM printed as extra columns, named `0x...`.
     pub watch: Vec<Watch>,
+    /// A recorded engine and road speed, (s, rpm, km/h), times rising: the crank follows it
+    /// instead of turning on the firmware's torque, for transients where the clutch or the
+    /// gear changes (the drive train is not modelled there).
+    pub follow: Option<Vec<(f64, f64, f64)>>,
+    /// Output every this many ms.
+    pub every_ms: u64,
+}
+
+/// Reads `t,rpm,kmh` rows (a header line first) for [`AccelOptions::follow`].
+pub fn read_follow(text: &str) -> Result<Vec<(f64, f64, f64)>, String> {
+    let mut out: Vec<(f64, f64, f64)> = Vec::new();
+    for (n, line) in text.lines().skip(1).enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: Vec<f64> = line
+            .split(',')
+            .map(|x| x.trim().parse::<f64>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| format!("follow row {}: wants t,rpm,kmh", n + 1))?;
+        let [t, rpm, kmh] = v[..] else {
+            return Err(format!("follow row {}: wants t,rpm,kmh", n + 1));
+        };
+        if out.last().is_some_and(|&(t0, _, _)| t <= t0) {
+            return Err(format!("follow row {}: t does not rise", n + 1));
+        }
+        out.push((t, rpm.max(0.0), kmh.max(0.0)));
+    }
+    if out.is_empty() {
+        return Err("no follow rows".into());
+    }
+    Ok(out)
+}
+
+/// Linear between the samples, held past the ends.
+fn follow_at(f: &[(f64, f64, f64)], t: f64) -> (f64, f64) {
+    let k = f.partition_point(|&(x, _, _)| x <= t);
+    if k == 0 {
+        return (f[0].1, f[0].2);
+    }
+    if k == f.len() {
+        return (f[k - 1].1, f[k - 1].2);
+    }
+    let ((t0, r0, v0), (t1, r1, v1)) = (f[k - 1], f[k]);
+    let a = (t - t0) / (t1 - t0);
+    (r0 + (r1 - r0) * a, v0 + (v1 - v0) * a)
 }
 
 /// A RAM value printed by `accel`: an f32, or a byte.
@@ -108,7 +154,7 @@ pub fn read_pedal(text: &str) -> Result<Vec<(f64, f64)>, String> {
     Ok(out)
 }
 
-/// Runs the pedal and returns CSV rows every 100 ms of the run:
+/// Runs the pedal and returns CSV rows every [`AccelOptions::every_ms`] of the run:
 /// `t,pedal,rpm,kmh,torque,fuel,pedal_ram`
 /// (the firmware's net torque, N·m, fuel per stroke, mm³, and the pedal it reads, %).
 /// Each [`AccelOptions::watch`] adds a column with its value.
@@ -136,12 +182,16 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
         m.chip.adc.input[p2.channel] = p2.code(s2);
     };
 
+    let (rpm0, kmh0) = match &o.follow {
+        Some(f) => follow_at(f, 0.0),
+        None => (o.rpm, f64::NAN),
+    };
     let mut pins = sh7059::pins::Merge::default();
-    pins.0.push(Box::new(Wheels::new(o.rpm, 0)));
+    pins.0.push(Box::new(Wheels::new(rpm0, 0)));
     pins.0.push(Box::new(sh7059::pins::SquareWave::new(
         sh7059::pins::Pin::Ti0(2),
         MAF_KEY,
-        maf_hz(o.rpm / 1000.0 * 20.0),
+        maf_hz(rpm0 / 1000.0 * 20.0),
         engine::wheel::CYCLES_PER_S,
         0,
     )));
@@ -151,7 +201,11 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
     vehicle.c_rr = o.c_rr.unwrap_or(vehicle.c_rr);
     vehicle.cd_a = o.cd_a.unwrap_or(vehicle.cd_a);
     let road = Road::default();
-    road.set(vehicle.kmh_at(o.rpm));
+    road.set(if o.follow.is_some() {
+        kmh0
+    } else {
+        vehicle.kmh_at(rpm0)
+    });
     o.car.wire(&mut chip, &road)?;
 
     let mut m = Machine::new(chip, true);
@@ -161,10 +215,13 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
         rail_asked_at: Some(addrs.rail_pressure_desired),
         ..ASTRA
     };
-    let mut plants = Plants::new(wiring, o.rpm, Some(Crank::new(o.rpm)), 100.0, o.intake_c);
-    plants.vehicle = Some(vehicle);
-    plants.road = Some(road);
+    let mut plants = Plants::new(wiring, rpm0, Some(Crank::new(rpm0)), 100.0, o.intake_c);
+    if o.follow.is_none() {
+        plants.vehicle = Some(vehicle);
+        plants.road = Some(road.clone());
+    }
     plants.held = true;
+    let every = o.every_ms.max(1);
 
     let ms = |s: f64| (s * 1000.0).round() as u64;
     let warm = ms(o.warm_s);
@@ -182,20 +239,32 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
             set_pedal(&mut m, p);
             last = Some(p);
         }
-        if k == warm {
+        if let Some(f) = &o.follow {
+            let (rpm, kmh) = follow_at(f, t.max(0.0));
+            road.set(kmh);
+            if (rpm - plants.rpm).abs() > 0.5 {
+                plants.rpm = rpm;
+                m.chip.stimulus_set("rpm", rpm);
+            }
+        } else if k == warm {
             plants.held = false;
         }
         m.run(1000 * bridge::link::CYCLES_PER_US);
         m.chip.hcan.ch[0].outbox.clear();
         let st = plants.step(&mut m, 0.001);
-        if k >= warm && (k - warm) % 100 == 0 {
+        let kmh = if o.follow.is_some() {
+            road.kmh()
+        } else {
+            st.kmh
+        };
+        if k >= warm && (k - warm) % every == 0 {
             write!(
                 out,
                 "{:.1},{:.1},{:.0},{:.2},{:.1},{:.2},{:.1}",
                 t,
                 p,
                 st.rpm,
-                st.kmh,
+                kmh,
                 f32_at(&m, addrs.net_trq),
                 f32_at(&m, addrs.fuel_requested),
                 f32_at(&m, addrs.pedal_position_ram)
@@ -223,5 +292,14 @@ mod tests {
         assert_eq!(pedal_at(&p, 9.0), 30.0);
         assert!(read_pedal("t,pedal\n1,5\n1,6\n").is_err());
         assert!(read_pedal("t,pedal\n").is_err());
+    }
+
+    #[test]
+    fn a_followed_speed_is_linear_between_samples() {
+        let f = read_follow("t,rpm,kmh\n0,800,0\n2,1800,40\n").unwrap();
+        assert_eq!(follow_at(&f, 1.0), (1300.0, 20.0));
+        assert_eq!(follow_at(&f, 5.0), (1800.0, 40.0));
+        assert!(read_follow("t,rpm,kmh\n0,800\n").is_err());
+        assert!(read_follow("t,rpm,kmh\n1,800,0\n0,900,0\n").is_err());
     }
 }
