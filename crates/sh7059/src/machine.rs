@@ -113,6 +113,12 @@ impl Probes {
     }
 }
 
+/// Native ahead-of-time execution engine plugged into [`Machine::run`].
+pub trait AotEngine: Send {
+    /// Runs until `end_insns`, `chip.next_event()`, sleep, or an interrupt/I/O boundary.
+    fn run(&mut self, cpu: &mut Cpu, chip: &mut Sh7059, end_insns: u64);
+}
+
 /// An SH7059 running its firmware.
 pub struct Machine {
     /// The core.
@@ -132,6 +138,8 @@ pub struct Machine {
     /// Code coverage, if set: one bit per halfword of the flash, set when an instruction
     /// at that address starts executing (see [`Machine::covered`]).
     pub coverage: Option<Box<[u64]>>,
+    /// Optional native AOT execution engine.
+    pub aot: Option<Box<dyn AotEngine>>,
 }
 
 /// Flash size covered by [`Machine::coverage`].
@@ -151,6 +159,7 @@ impl Machine {
             resume: None,
             probes: None,
             coverage: None,
+            aot: None,
         }
     }
 
@@ -263,6 +272,10 @@ impl Machine {
     /// Runs until `count` more instructions have executed, or the CPU sleeps with no
     /// event left to wake it.
     pub fn run(&mut self, count: u64) {
+        if self.aot.is_some() {
+            self.run_aot(count);
+            return;
+        }
         let end = self.cpu.instructions + count;
         let mut idle = 0u32;
         if let Some(level) = self.resume.take() {
@@ -322,6 +335,86 @@ impl Machine {
                 break;
             }
             // Asleep through a million timer events without a wake-up: give up.
+            idle = if self.cpu.instructions == before {
+                idle + 1
+            } else {
+                0
+            };
+            if idle > 1_000_000 {
+                break;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_aot(&mut self, count: u64) {
+        let end = self.cpu.instructions + count;
+        let mut idle = 0u32;
+        if let Some(level) = self.resume.take() {
+            self.probe();
+            if !self.execute(level) {
+                return;
+            }
+        }
+        let debugging =
+            self.chip.trace.is_some() || self.chip.watch.is_some() || self.coverage.is_some();
+        let probing = self.probes.is_some();
+        let (entries, mut waiting) = self.probe_state();
+        let low = entries.iter().copied().min().unwrap_or(u32::MAX);
+        let span = entries
+            .iter()
+            .filter(|&&e| e != u32::MAX)
+            .map(|&e| e - low)
+            .max()
+            .unwrap_or(0);
+        while self.cpu.instructions < end {
+            let before = self.cpu.instructions;
+            let level = self.take_interrupt();
+            if probing {
+                let pc = self.cpu.pc;
+                if pc == waiting || (pc.wrapping_sub(low) <= span && entries.contains(&pc)) {
+                    waiting = self.probe_hit();
+                }
+            }
+            if !debugging && !probing && !self.cpu.sleeping {
+                if self.chip.ram_hold_empty()
+                    && self.chip.pending_level() == 0
+                    && let Some(mut aot) = self.aot.take()
+                {
+                    aot.run(&mut self.cpu, &mut self.chip, end);
+                    self.aot = Some(aot);
+                    if self.cpu.cycles >= self.chip.next_event() {
+                        self.chip.set_now(self.cpu.cycles);
+                        self.chip.advance();
+                    }
+                } else {
+                    loop {
+                        self.chip.now = self.cpu.cycles;
+                        self.cpu.step(&mut self.chip);
+                        if self.cpu.cycles >= self.chip.next_event {
+                            self.chip.now = self.cpu.cycles;
+                            self.chip.advance();
+                            break;
+                        }
+                        if self.cpu.instructions >= end
+                            || self.cpu.sleeping
+                            || self.chip.pending.0 != 0
+                        {
+                            break;
+                        }
+                    }
+                }
+            } else if !debugging && !self.cpu.sleeping {
+                self.chip.now = self.cpu.cycles;
+                self.cpu.step(&mut self.chip);
+                if self.cpu.cycles >= self.chip.next_event {
+                    self.chip.now = self.cpu.cycles;
+                    self.chip.advance();
+                }
+            } else if !self.execute(level) {
+                break;
+            }
             idle = if self.cpu.instructions == before {
                 idle + 1
             } else {

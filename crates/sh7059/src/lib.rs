@@ -24,7 +24,7 @@ mod machine;
 pub mod pins;
 pub mod sci;
 
-pub use machine::{Call, Machine, Probes, Stop};
+pub use machine::{AotEngine, Call, Machine, Probes, Stop};
 use sh2e::Bus;
 use std::fmt;
 
@@ -447,6 +447,36 @@ impl Sh7059 {
     /// The flash image as loaded.
     pub fn rom(&self) -> &[u8] {
         &self.rom
+    }
+
+    /// On-chip 80 KB RAM slice.
+    pub fn ram(&self) -> &[u8] {
+        &self.ram
+    }
+
+    /// Mutable on-chip 80 KB RAM slice.
+    pub fn ram_mut(&mut self) -> &mut [u8] {
+        &mut self.ram
+    }
+
+    /// Cycle timestamp of the next scheduled peripheral event.
+    pub fn next_event(&self) -> u64 {
+        self.next_event
+    }
+
+    /// Current highest pending interrupt level (0 if none).
+    pub fn pending_level(&self) -> u32 {
+        self.pending.0
+    }
+
+    /// Updates the chip's current cycle timestamp.
+    pub fn set_now(&mut self, now: u64) {
+        self.now = now;
+    }
+
+    /// True when no `ram_hold` overrides are active.
+    pub fn ram_hold_empty(&self) -> bool {
+        self.ram_hold.is_empty()
     }
 
     /// Sets `mask` in every later read of the register byte at `addr`, which must be in

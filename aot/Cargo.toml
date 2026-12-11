@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "sh705x-aot"
+version = "0.1.0"
+edition = "2024"
+authors = ["Pablo Soage <p.soage@udc.es>"]
+license = "GPL-3.0-or-later"
+
+[dependencies]
+sh2e = { path = "../crates/sh2e" }
+sh7059 = { path = "../crates/sh7059" }
+board = { path = "../crates/board" }
+engine = { path = "../crates/engine" }
+bridge = { path = "../crates/bridge" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

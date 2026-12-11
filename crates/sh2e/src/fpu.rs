@@ -276,51 +276,55 @@ impl Cpu {
         (invalid && self.fpscr & ENABLE_V != 0) || (div_zero && self.fpscr & ENABLE_Z != 0)
     }
 
-    /// Commits an arithmetic result to FRn, or takes the FPU exception.
-    fn fpu_commit<B: Bus>(&mut self, bus: &mut B, n: usize, out: Out, next: u32) -> Flow {
-        if self.fpu_status(out.invalid, out.div_zero) {
-            self.raise(bus, vector::FPU, next);
-            return Flow::Done;
-        }
-        self.fr[n] = out.value;
-        Flow::Next
-    }
-
+    /// Executes a register-only FPU arithmetic/compare/conversion instruction.
+    /// Returns `true` if an FPU exception is signalled (caller must raise vector::FPU).
     #[inline(always)]
-    pub(crate) fn exec_fpu<B: Bus>(&mut self, bus: &mut B, op: Op, code: u16, next: u32) -> Flow {
+    pub fn step_fpu_arith(&mut self, op: Op, code: u16) -> bool {
         let n = n(code);
         let m = m(code);
         match op {
             Op::Fadd => {
                 let o = self.fadd(self.fr[n], self.fr[m]);
-                return self.fpu_commit(bus, n, o, next);
+                if self.fpu_status(o.invalid, o.div_zero) {
+                    return true;
+                }
+                self.fr[n] = o.value;
             }
             Op::Fsub => {
                 let o = self.fsub(self.fr[n], self.fr[m]);
-                return self.fpu_commit(bus, n, o, next);
+                if self.fpu_status(o.invalid, o.div_zero) {
+                    return true;
+                }
+                self.fr[n] = o.value;
             }
             Op::Fmul => {
                 let o = self.fmul(self.fr[n], self.fr[m]);
-                return self.fpu_commit(bus, n, o, next);
+                if self.fpu_status(o.invalid, o.div_zero) {
+                    return true;
+                }
+                self.fr[n] = o.value;
             }
             Op::Fdiv => {
                 let o = self.fdiv(self.fr[n], self.fr[m]);
-                return self.fpu_commit(bus, n, o, next);
+                if self.fpu_status(o.invalid, o.div_zero) {
+                    return true;
+                }
+                self.fr[n] = o.value;
             }
             Op::Fmac => {
                 let o = self.fmac(self.fr[0], self.fr[m], self.fr[n]);
-                return self.fpu_commit(bus, n, o, next);
+                if self.fpu_status(o.invalid, o.div_zero) {
+                    return true;
+                }
+                self.fr[n] = o.value;
             }
             Op::FcmpEq | Op::FcmpGt => {
                 let (t, invalid) = self.fcmp(self.fr[n], self.fr[m], op == Op::FcmpGt);
                 if self.fpu_status(invalid, false) {
-                    self.raise(bus, vector::FPU, next);
-                    return Flow::Done;
+                    return true;
                 }
                 self.set_t(t);
             }
-            // Software manual 7.3.1 and 7.3.12: a quiet NaN gives the default qNaN, a
-            // signalling one is an invalid operation, a denormal counts as zero.
             Op::Fneg | Op::Fabs => {
                 let x = self.fr[n];
                 let (v, invalid) = if is_nan(x) {
@@ -330,22 +334,45 @@ impl Cpu {
                     (if op == Op::Fneg { f ^ SIGN } else { f & !SIGN }, false)
                 };
                 if self.fpu_status(invalid, false) {
-                    self.raise(bus, vector::FPU, next);
-                    return Flow::Done;
+                    return true;
                 }
                 self.fr[n] = v;
             }
-            // FLDS and FTRC: 1111mmmm00x11101, the register is in bits 11..8.
             Op::Ftrc => {
                 let (v, invalid) = self.ftrc(self.fr[n]);
                 if self.fpu_status(invalid, false) {
-                    self.raise(bus, vector::FPU, next);
-                    return Flow::Done;
+                    return true;
                 }
                 self.fpul = v;
             }
             Op::Float => {
                 self.fr[n] = rz32(self.fpul as i32 as f64);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn exec_fpu<B: Bus>(&mut self, bus: &mut B, op: Op, code: u16, next: u32) -> Flow {
+        let n = n(code);
+        let m = m(code);
+        match op {
+            Op::Fadd
+            | Op::Fsub
+            | Op::Fmul
+            | Op::Fdiv
+            | Op::Fmac
+            | Op::FcmpEq
+            | Op::FcmpGt
+            | Op::Fneg
+            | Op::Fabs
+            | Op::Ftrc
+            | Op::Float => {
+                if self.step_fpu_arith(op, code) {
+                    self.raise(bus, vector::FPU, next);
+                    return Flow::Done;
+                }
             }
             Op::Flds => self.fpul = self.fr[n],
             Op::Fsts => self.fr[n] = self.fpul,

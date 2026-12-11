@@ -10,6 +10,11 @@ dumps/
 
 # Build output
 /target/
+/target-wsl*/
+aot/target*/
+*.so
+*.dll
+*.o
 
 # Tool output
 *.log

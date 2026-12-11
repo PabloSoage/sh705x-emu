@@ -184,6 +184,16 @@ impl Cpu {
         (self.sr & SR_I_MASK) >> 4
     }
 
+    /// Whether the last instruction blocked interrupts on the following step.
+    pub fn irq_block(&self) -> bool {
+        self.irq_block
+    }
+
+    /// Sets the post-instruction interrupt-block flag.
+    pub fn set_irq_block(&mut self, v: bool) {
+        self.irq_block = v;
+    }
+
     /// Exception processing for address errors, interrupts and instructions (manual
     /// 6.1.2): SR and then `saved_pc` are pushed on the stack pointed to by R15, and
     /// execution continues at the address in vector `vector` of the table at VBR.
