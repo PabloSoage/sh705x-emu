@@ -187,6 +187,8 @@ impl Cpu {
     /// Exception processing for address errors, interrupts and instructions (manual
     /// 6.1.2): SR and then `saved_pc` are pushed on the stack pointed to by R15, and
     /// execution continues at the address in vector `vector` of the table at VBR.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn raise<B: Bus>(&mut self, bus: &mut B, vector: u32, saved_pc: u32) {
         let sp = self.r[15].wrapping_sub(4);
         bus.write32(sp, self.sr);

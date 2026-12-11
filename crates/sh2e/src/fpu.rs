@@ -286,6 +286,7 @@ impl Cpu {
         Flow::Next
     }
 
+    #[inline(always)]
     pub(crate) fn exec_fpu<B: Bus>(&mut self, bus: &mut B, op: Op, code: u16, next: u32) -> Flow {
         let n = n(code);
         let m = m(code);

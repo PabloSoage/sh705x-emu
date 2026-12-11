@@ -483,20 +483,22 @@ impl Sh7059 {
 
     #[inline(always)]
     fn read<const N: usize>(&mut self, addr: u32) -> [u8; N] {
-        // Flash and RAM straight away when nothing watches: most data accesses.
+        // RAM first: most data accesses go there.
         if self.watch.is_none() {
-            let rom = addr.wrapping_sub(ROM_BASE) as usize;
-            if rom + N <= ROM_SIZE {
-                return self.rom[rom..rom + N].try_into().expect("N bytes");
-            }
             let ram = addr.wrapping_sub(RAM_BASE) as usize;
             if ram + N <= RAM_SIZE {
                 return self.ram[ram..ram + N].try_into().expect("N bytes");
+            }
+            let rom = addr.wrapping_sub(ROM_BASE) as usize;
+            if rom + N <= ROM_SIZE {
+                return self.rom[rom..rom + N].try_into().expect("N bytes");
             }
         }
         self.read_any(addr)
     }
 
+    #[cold]
+    #[inline(never)]
     fn read_any<const N: usize>(&mut self, addr: u32) -> [u8; N] {
         let mut out = [0; N];
         match fit(region(addr), N) {
@@ -542,6 +544,8 @@ impl Sh7059 {
         self.write_any(addr, bytes)
     }
 
+    #[cold]
+    #[inline(never)]
     fn write_any<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
         if let Some(w) = self.watch.as_mut() {
             w.check(self.trace_pc, self.instruction, addr, &bytes, true);
@@ -644,6 +648,7 @@ impl Sh7059 {
 
     /// Takes the peripheral events due by `now` and refreshes the pending interrupt and
     /// the next event.
+    #[cold]
     pub fn advance(&mut self) {
         self.take_edges();
         self.cmt.advance(self.now);
@@ -855,21 +860,27 @@ impl Sh7059 {
 }
 
 impl Bus for Sh7059 {
+    #[inline(always)]
     fn read8(&mut self, addr: u32) -> u8 {
         self.read::<1>(addr)[0]
     }
+    #[inline(always)]
     fn read16(&mut self, addr: u32) -> u16 {
         u16::from_be_bytes(self.read(addr))
     }
+    #[inline(always)]
     fn read32(&mut self, addr: u32) -> u32 {
         u32::from_be_bytes(self.read(addr))
     }
+    #[inline(always)]
     fn write8(&mut self, addr: u32, value: u8) {
         self.write(addr, [value]);
     }
+    #[inline(always)]
     fn write16(&mut self, addr: u32, value: u16) {
         self.write(addr, value.to_be_bytes());
     }
+    #[inline(always)]
     fn write32(&mut self, addr: u32, value: u32) {
         self.write(addr, value.to_be_bytes());
     }
