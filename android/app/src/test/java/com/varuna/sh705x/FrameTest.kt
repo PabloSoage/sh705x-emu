@@ -8,10 +8,15 @@ import org.junit.Test
 
 /** The frame as `crates/android` lays it out (`Live::frame`, checked there by its own tests). */
 class FrameTest {
-    private fun frame(columns: List<DoubleArray>, pulses: List<DoubleArray>, crank: Double = 363.0): DoubleArray {
+    private fun frame(
+        columns: List<DoubleArray>,
+        pulses: List<DoubleArray>,
+        crank: Double = 363.0,
+        native: Double = 1.0,
+    ): DoubleArray {
         val header = doubleArrayOf(
             2_000_000.0, crank, 750.0, 0.98, 1.0, 0.01, 2.0,
-            columns.size.toDouble(), pulses.size.toDouble(),
+            columns.size.toDouble(), pulses.size.toDouble(), native,
         )
         return header + columns.fold(DoubleArray(0)) { a, c -> a + c } + pulses.fold(DoubleArray(0)) { a, p -> a + p }
     }
@@ -29,6 +34,14 @@ class FrameTest {
         assertTrue(f.running)
         assertEquals(0.01, f.speed, 0.0)
         assertEquals(Frame.PLANTS_TURNING, f.plants)
+        assertEquals(true, f.native)
+    }
+
+    @Test
+    fun the_native_code_is_on_off_or_absent() {
+        assertEquals(false, Frame(frame(emptyList(), emptyList(), native = 0.0)).native)
+        assertNull(Frame(frame(emptyList(), emptyList(), native = -1.0)).native)
+        assertNull(Frame.EMPTY.native)
     }
 
     @Test
