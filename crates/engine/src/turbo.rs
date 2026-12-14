@@ -20,20 +20,38 @@ const FUELS: [f64; 7] = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
 /// The car's median boost over the barometer, kPa, in bands of 500 rpm and 10 mm³ around
 /// each point, where a band had 200 samples or more [MED]; the others interpolated or
 /// carried from the next band, marked `*` [DER]; at 3000 rpm and 30 mm³, 206 samples read
-/// 30.6 kPa, out of line with both neighbours, and the mean of these is used. With no
-/// fuel the boost is taken as none: what the car shows then is the lag of what came
-/// before.
+/// 30.6 kPa, out of line with both neighbours, and the mean of these is used. The column
+/// with no fuel is the boost the car keeps in overrun, 3 s or more after the fuel went to
+/// 0, on route 72 (the only one of the three that logged the barometer), 4000 rpm carried
+/// from 3500 (resultados fase 28) [MED]: not the lag of what came before, as was taken
+/// until then.
 #[rustfmt::skip]
 const BOOST: [[f64; 7]; 7] = [
     //  0     10     20     30     40     50     60 mm³
-    [0.0,   0.0,   3.5,   7.0,  14.5,  25.0, 35.0], // 1000 rpm (50*, 60*)
-    [0.0,   2.4,  11.8,  34.1,  48.9,  75.6, 118.5], // 1500
-    [0.0,   7.8,  24.9,  56.7,  86.2, 112.0, 126.4], // 2000
-    [0.0,  13.9,  42.1,  79.5, 112.0, 121.3, 136.6], // 2500
-    [0.0,   9.2,  43.5,  79.9, 107.1, 140.0, 141.0], // 3000 (10*, 20*, 30*)
+    [4.3,   0.0,   3.5,   7.0,  14.5,  25.0, 35.0], // 1000 rpm (50*, 60*)
+    [9.0,   2.4,  11.8,  34.1,  48.9,  75.6, 118.5], // 1500
+    [10.0,  7.8,  24.9,  56.7,  86.2, 112.0, 126.4], // 2000
+    [10.7, 13.9,  42.1,  79.5, 112.0, 121.3, 136.6], // 2500
+    [1.8,   9.2,  43.5,  79.9, 107.1, 140.0, 141.0], // 3000 (10*, 20*, 30*)
     [0.0,   4.4,  44.9,  80.3, 107.7, 133.6, 137.0], // 3500 (60*)
-    [0.0,  23.6,  48.6,  77.4, 100.2, 122.9, 130.0], // 4000 (60*)
+    [0.0,  23.6,  48.6,  77.4, 100.2, 122.9, 130.0], // 4000 (0*, 60*)
 ];
+
+/// The car's VGT command in overrun, %, in the same samples as [`BOOST`]'s first column,
+/// by the same speeds (4000 carried from 3500) [MED]: the vanes that boost was made with.
+const OVERRUN_VGT: [f64; 7] = [58.0, 56.9, 52.6, 49.4, 38.8, 32.6, 32.6];
+
+/// The car's VGT command in overrun at `rpm`, %, interpolated and held at the ends.
+pub fn overrun_vgt(rpm: f64) -> f64 {
+    let r = rpm.clamp(SPEEDS[0], SPEEDS[SPEEDS.len() - 1]);
+    let i = SPEEDS
+        .iter()
+        .rposition(|&a| a <= r)
+        .unwrap_or(0)
+        .min(SPEEDS.len() - 2);
+    let f = (r - SPEEDS[i]) / (SPEEDS[i + 1] - SPEEDS[i]);
+    OVERRUN_VGT[i] + (OVERRUN_VGT[i + 1] - OVERRUN_VGT[i]) * f
+}
 
 /// The car's boost over the barometer with its own vanes, kPa, interpolated in speed and
 /// fuel and held at the edges.
@@ -105,11 +123,16 @@ impl Turbo {
     /// The boost over the barometer it settles at, kPa, at `rpm` with `q` mm³ a stroke and
     /// the VGT command at `vgt` %.
     pub fn steady(rpm: f64, q: f64, vgt: f64) -> f64 {
-        if rpm <= 0.0 || q <= 0.0 {
+        if rpm <= 0.0 {
             return 0.0;
         }
+        let q = q.max(0.0);
         let gas = car_boost(rpm, q);
-        let vanes = (vgt.max(0.0) / typical_vgt(rpm)).powi(2);
+        // The vanes each column was measured with: the car's overrun command with no fuel,
+        // its usual one from 10 mm³ on.
+        let w = (q / FUELS[1]).min(1.0);
+        let reference = overrun_vgt(rpm) + (typical_vgt(rpm) - overrun_vgt(rpm)) * w;
+        let vanes = (vgt.max(0.0) / reference).powi(2);
         (gas * vanes).min(MAX_BOOST)
     }
 
@@ -139,10 +162,27 @@ mod tests {
         assert!((b - 110.0).abs() < 25.0, "{b}");
         // At idle there is next to none.
         assert!(Turbo::steady(750.0, 7.0, 60.0) < 3.0);
-        // No fuel or no speed, no boost; never past the top.
-        assert_eq!(Turbo::steady(2000.0, -10.0, 60.0), 0.0);
+        // No speed, no boost; never past the top.
         assert_eq!(Turbo::steady(0.0, 40.0, 60.0), 0.0);
         assert_eq!(Turbo::steady(4000.0, 80.0, 100.0), MAX_BOOST);
+    }
+
+    #[test]
+    fn in_overrun_it_keeps_the_cars_boost() {
+        // No fuel, the car's own overrun vanes: route 72's 10.0 kPa at 2000 rpm.
+        let b = Turbo::steady(2000.0, 0.0, overrun_vgt(2000.0));
+        assert!((b - 10.0).abs() < 1e-9, "{b}");
+        // Less than no fuel is no fuel.
+        assert_eq!(Turbo::steady(2000.0, -10.0, overrun_vgt(2000.0)), b);
+        // Between 0 and 10 mm³, between the two columns with their own vanes.
+        let half = Turbo::steady(
+            2000.0,
+            5.0,
+            (overrun_vgt(2000.0) + typical_vgt(2000.0)) / 2.0,
+        );
+        assert!((half - (10.0 + 7.8) / 2.0).abs() < 1e-9, "{half}");
+        // Above 3000 rpm the car kept next to none.
+        assert!(Turbo::steady(3500.0, 0.0, 32.6) < 0.1);
     }
 
     #[test]
