@@ -141,6 +141,9 @@ pub struct Snapshot {
     pub console: Vec<String>,
     /// Bytes sent and received on each SCI channel.
     pub sci: [(usize, usize); 5],
+    /// The firmware runs natively (`--aot`): `None` without a library, false while
+    /// something has to see every instruction (see [`sh7059::Machine::native`]).
+    pub native: Option<bool>,
     /// The engine as set: speed and sensors.
     pub engine: Engine,
     /// The plants around the ECU.
@@ -386,6 +389,7 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
                     .map(|k| m.chip.peek(mem_addr.wrapping_add(k)))
                     .collect(),
                 rt_factor: if running { rt_factor } else { 0.0 },
+                native: m.native(),
                 adc: m.chip.adc.input,
                 real_time,
                 speed,
@@ -458,6 +462,7 @@ pub fn first_snapshot(m: &Machine, engine: &Engine) -> Snapshot {
         mem_addr: sh7059::RAM_BASE,
         mem: vec![0; MEM_WINDOW as usize],
         rt_factor: 0.0,
+        native: m.native(),
         adc: m.chip.adc.input,
         real_time: true,
         speed: 1.0,

@@ -294,6 +294,23 @@ impl App {
                     ms / 1000.0,
                     s.rt_factor
                 ));
+                if let Some(on) = s.native {
+                    let (text, why) = if !on {
+                        (
+                            RichText::new("native code: off").weak(),
+                            "Something has to see every instruction (breakpoints, the \
+                             maps view, a plugin's probes): the firmware is interpreted \
+                             until it is closed.",
+                        )
+                    } else {
+                        (
+                            RichText::new("native code"),
+                            "The firmware runs from the library sh705x aot-compile built \
+                             for this flash: the same results as interpreted, faster.",
+                        )
+                    };
+                    ui.label(text).on_hover_text(why);
+                }
                 if let Some(stop) = s.stop {
                     ui.label(RichText::new(format!("stopped: {stop:?}")).color(Color32::YELLOW));
                 }

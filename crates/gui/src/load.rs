@@ -1,6 +1,7 @@
-//! The load screen: the flash image, the EEPROM image if there is one, and how its four
-//! chips lie in the dump, chosen with the system's file dialog, typed in or dropped onto
-//! the window. The command line's `--flash`, `--eeprom` and `--eeprom-layout` fill it in.
+//! The load screen: the flash image, the EEPROM image if there is one, how its four chips
+//! lie in the dump, and a native library for the flash if there is one, chosen with the
+//! system's file dialog, typed in or dropped onto the window. The command line's
+//! `--flash`, `--eeprom`, `--eeprom-layout` and `--aot` fill it in.
 
 use eframe::egui::{self, RichText};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ pub struct Images {
     pub eeprom: Option<Vec<u8>>,
     /// How the EEPROM dump's blocks map onto the chips.
     pub layout: board::Layout,
+    /// The native library to run the firmware with, if given (`sh705x aot-compile`).
+    pub aot: Option<PathBuf>,
 }
 
 /// What the screen holds.
@@ -28,6 +31,8 @@ pub struct Load {
     pub eeprom: String,
     /// The EEPROM layout, as `--eeprom-layout` takes it.
     pub layout: String,
+    /// Path of the native library from `sh705x aot-compile`, empty for none.
+    pub aot: String,
     /// What went wrong the last time.
     pub error: Option<String>,
 }
@@ -38,6 +43,7 @@ impl Default for Load {
             flash: String::new(),
             eeprom: String::new(),
             layout: layout_text(board::DEFAULT_LAYOUT),
+            aot: String::new(),
             error: None,
         }
     }
@@ -98,10 +104,20 @@ impl Load {
             }
             Some(e)
         };
+        // Whether it is built for this flash is checked when it loads, at power-on.
+        let aot_path = self.aot.trim();
+        let aot = if aot_path.is_empty() {
+            None
+        } else if Path::new(aot_path).is_file() {
+            Some(PathBuf::from(aot_path))
+        } else {
+            return Err(format!("{aot_path}: no such file"));
+        };
         Ok(Images {
             flash,
             eeprom,
             layout: parse_layout(&self.layout)?,
+            aot,
         })
     }
 
@@ -187,6 +203,31 @@ impl Load {
                         self.layout = layout_text(board::DEFAULT_LAYOUT);
                     }
                     ui.end_row();
+
+                    ui.label("Native code (optional)").on_hover_text(
+                        "A library sh705x aot-compile built for this flash: the firmware \
+                         then runs as native code, with the same results, faster. It is \
+                         used while no breakpoint or watch is set.",
+                    );
+                    ui.add_sized(
+                        [520.0, 20.0],
+                        egui::TextEdit::singleline(&mut self.aot)
+                            .hint_text("none: the firmware is interpreted"),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Choose…").clicked()
+                            && let Some(p) = pick_library(&self.aot)
+                        {
+                            self.aot = p;
+                        }
+                        if ui
+                            .add_enabled(!self.aot.is_empty(), egui::Button::new("None"))
+                            .clicked()
+                        {
+                            self.aot.clear();
+                        }
+                    });
+                    ui.end_row();
                 });
             ui.add_space(12.0);
             let ready = !self.flash.trim().is_empty();
@@ -222,12 +263,25 @@ impl Load {
     }
 }
 
-/// The system's open dialog, starting where `current` is.
+/// The system's open dialog for an image, starting where `current` is.
 fn pick(title: &str, current: &str) -> Option<String> {
-    let mut d = rfd::FileDialog::new()
+    let d = rfd::FileDialog::new()
         .set_title(title)
-        .add_filter("Dumps", &["bin", "ori", "eep", "rom"])
-        .add_filter("All files", &["*"]);
+        .add_filter("Dumps", &["bin", "ori", "eep", "rom"]);
+    open(d, current)
+}
+
+/// The system's open dialog for a native library, starting where `current` is.
+fn pick_library(current: &str) -> Option<String> {
+    let d = rfd::FileDialog::new()
+        .set_title("Native library (sh705x aot-compile)")
+        .add_filter("Libraries", &[aot::LIBRARY_EXTENSION]);
+    open(d, current)
+}
+
+/// Shows `d`, with all files as a choice too, in `current`'s folder if it has one.
+fn open(mut d: rfd::FileDialog, current: &str) -> Option<String> {
+    d = d.add_filter("All files", &["*"]);
     if let Some(dir) = Path::new(current.trim()).parent().filter(|d| d.is_dir()) {
         d = d.set_directory(dir);
     }
@@ -262,6 +316,12 @@ mod tests {
         std::fs::write(&small, [0u8; 16]).unwrap();
         l.flash = small.display().to_string();
         assert!(l.read().is_err(), "a 16-byte flash");
+        let big = dir.join("flash.bin");
+        std::fs::write(&big, vec![0xFFu8; sh7059::ROM_SIZE]).unwrap();
+        l.flash = big.display().to_string();
+        assert!(l.read().unwrap().aot.is_none());
+        l.aot = "/no/such/library".into();
+        assert!(l.read().err().unwrap().contains("/no/such/library"));
     }
     fn harness(load: Load) -> egui_kittest::Harness<'static, Load> {
         egui_kittest::Harness::builder()

@@ -20,9 +20,11 @@ sh705x obd   --flash ecu.bin --aot ecu.dll 0100
 sh705x aot-verify --flash ecu.bin --rpm 800 --aot ecu.dll --max 200000000
 ```
 
-`injection-scenarios` takes `--aot` too. clang is looked for in `SH705X_CLANG`, then on
-the PATH, then (Windows) in `C:\Program Files\LLVM\bin`. A library records the flash it
-was compiled from and only loads with that flash, and with this version of the interface.
+`injection-scenarios` and `sh705x-gui` take `--aot` too; the GUI also on its load screen,
+and its status bar says whether the native code is in use (breakpoints, the maps view and
+plugin probes need every instruction, so they turn it off while they are on). clang is
+looked for in `SH705X_CLANG`, then on the PATH, then (Windows) in
+`C:\Program Files\LLVM\bin`. A library records the flash it was compiled from and only loads with that flash, and with this version of the interface.
 
 ## How it works
 

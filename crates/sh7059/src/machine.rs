@@ -312,6 +312,20 @@ impl Machine {
         true
     }
 
+    /// Whether [`Machine::run_until`] runs the firmware natively now: `None` without a
+    /// native engine; with one, false while something has to see every instruction
+    /// (breakpoints, a watch, an I/O trace, probes or coverage).
+    pub fn native(&self) -> Option<bool> {
+        self.aot.as_ref()?;
+        Some(
+            self.breakpoints.is_empty()
+                && self.chip.watch.is_none()
+                && self.chip.trace.is_none()
+                && self.probes.is_none()
+                && self.coverage.is_none(),
+        )
+    }
+
     /// Runs until `count` more instructions have executed, or the CPU sleeps with no
     /// event left to wake it.
     pub fn run(&mut self, count: u64) {
@@ -663,5 +677,25 @@ mod tests {
         let c = p.calls[0];
         assert_eq!((c.routine, c.ret, c.r4), (0x100A, 0x1006, 0x0009_DADC));
         assert_eq!(c.fr0, 1.0);
+    }
+
+    /// Stands in for a native library: runs nothing.
+    struct Idle;
+
+    impl AotEngine for Idle {
+        fn run(&mut self, _: &mut Cpu, _: &mut Sh7059, _: u64) {}
+    }
+
+    #[test]
+    fn it_says_when_the_firmware_runs_natively() {
+        let mut m = Machine::new(Sh7059::new(&program()).unwrap(), true);
+        assert_eq!(m.native(), None, "no native engine");
+        m.aot = Some(Box::new(Idle));
+        assert_eq!(m.native(), Some(true));
+        m.breakpoints.push(0x1000);
+        assert_eq!(m.native(), Some(false), "a breakpoint");
+        m.breakpoints.clear();
+        m.enable_coverage();
+        assert_eq!(m.native(), Some(false), "coverage");
     }
 }

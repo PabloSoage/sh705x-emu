@@ -10,8 +10,11 @@
 //! sh705x-gui [--flash <flash.bin>] [--eeprom <eeprom.bin>] [--eeprom-layout 0123[le]]
 //!            [--plants held|torque] [--drive <drive.csv>] [--slow-at <ms>] [--speed <x>]
 //!            [--show engine,maps,scope] [--charts <names>] [--window <ms>] [--map <descriptor>] [--labels <file>]
-//!            [--compare <flash.bin>]
+//!            [--compare <flash.bin>] [--aot <library>]
 //! ```
+//!
+//! `--aot` runs the firmware as native code from a library `sh705x aot-compile` built for
+//! the flash: the same results, faster, while no breakpoint or watch is set.
 
 // A window, not a console program, in release builds on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -40,6 +43,7 @@ fn main() -> Result<(), String> {
         match a.as_str() {
             "--flash" => load.flash = v.clone(),
             "--eeprom" => load.eeprom = v.clone(),
+            "--aot" => load.aot = v.clone(),
             "--eeprom-layout" => {
                 load::parse_layout(v)?;
                 load.layout = v.clone();
@@ -89,6 +93,9 @@ impl Running {
     /// Powers an ECU on with `images`, ignition on, the engine still, paused.
     fn start(images: load::Images, load: load::Load) -> Result<Self, String> {
         let mut m = session::machine(&images.flash, images.eeprom.as_deref(), images.layout)?;
+        if let Some(lib) = &images.aot {
+            aot::attach(&mut m, lib).map_err(|e| format!("{}: {e}", lib.display()))?;
+        }
         let engine = emu::Engine::ignition_on();
         engine.apply(&mut m);
         let shared = Arc::new(Mutex::new(emu::first_snapshot(&m, &engine)));

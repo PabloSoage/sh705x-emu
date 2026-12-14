@@ -1010,6 +1010,7 @@ dependencies = [
 name = "gui"
 version = "0.4.3"
 dependencies = [
+ "aot",
  "board",
  "bridge",
  "eframe",
