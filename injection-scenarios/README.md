@@ -69,6 +69,10 @@ codes to set, so there the two change the torque by 10.5 N·m at most (a full-pe
 firmware's torque, for transients with the clutch or a gear change, which the drive train
 model does not cover; `--every MS` sets the output step (100 ms).
 
+Every command takes `--aot <library>`: the firmware run natively, from a library that
+`sh705x aot-compile` built for the same flash (see `crates/aot`). The output is the same as
+without it, to the last digit; long runs (`accel`, a whole `grid`) take less time.
+
 ## What it reports
 
 - **scenario**: one operating point — driver-demand torque, delivered/net torque, the smoke

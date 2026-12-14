@@ -38,6 +38,10 @@ usage: sh705x info  --flash <flash.bin> [--eeprom <eeprom.bin>]
                     [--port <port>] [--adc <channel:code>]...
        sh705x bench --flash <flash.bin> [--eeprom <eeprom.bin>] [--rpm <rpm>]
                     [--seconds <s>] [--adc <channel:code>]...
+       sh705x aot-compile --flash <flash.bin> --out <library> [--warmup <instructions>]
+                    [the ECU options of obd]
+       sh705x aot-verify --flash <flash.bin> --aot <library> [--max <instructions>]
+                    [--chunk <instructions>] [the ECU options of obd]
        sh705x maps  --flash <flash.bin> [--compare <other.bin>] [--eeprom <eeprom.bin>]
                     [--rpm-list 750,1500,...] [--pedal-list 0,25,...] [--sensor <key=value>]...
        sh705x catalog --flash <flash.bin> [--out <maps.csv>] [--2d-only | --3d-only]
@@ -71,7 +75,9 @@ commands:
           sends its frame 0x1E9 on the bus unless --peers none; --peers car adds the
           car's other nodes as they send standing still; --status 4.1=FF has a status
           chip report a byte (SCI3 chips 0 and 1 on PJ1 and PJ0, SCI4 on PD5 and PD6;
-          on SCI4 a set bit is an output stage's fault: 4.1=FF gives P2103)
+          on SCI4 a set bit is an output stage's fault: 4.1=FF gives P2103);
+          --aot <library> runs the firmware natively (see aot-compile), here and in
+          every command that boots the ECU
           ('0100', 'ATSH7E0', '1A90'...) over the emulated CAN bus, in virtual time;
           prints each answer as an ELM327 would
   serve   run the ECU in real time and serve an ELM327 on TCP (port 35000 by
@@ -83,7 +89,16 @@ commands:
   bench   boot the ECU as obd does, then run --seconds (5 by default) of ECU time as
           fast as it goes, and print the real-time factor: ECU time over wall time,
           1.00 being just real time
-  maps    boot the ECU at each engine speed and pedal position of a grid (--rpm-list,
+  aot-compile  run the ECU as obd would (--rpm 800 is a good warm-up) for --warmup
+          instructions (100 M) to see what the firmware executes and where it jumps,
+          find the rest of its code, write it as C and build it with clang (on the
+          PATH, in LLVM's default folder on Windows, or SH705X_CLANG) into a library
+          for this machine. --aot <library> then runs the firmware natively, with the
+          interpreter's results cycle for cycle; a library only loads with the flash
+          it was compiled from
+  aot-verify  run the ECU from reset with and without --aot side by side for --max
+          instructions (100 M), comparing registers and RAM every --chunk (1000)
+  maps   boot the ECU at each engine speed and pedal position of a grid (--rpm-list,
           --pedal-list), the engine held there with the plants around it, and read its
           setpoints: fuel asked for, desired rail pressure, boost and air flow, load,
           desired EGR and throttle; with --compare, the same on
@@ -155,6 +170,11 @@ pub enum Command {
     Sm3(EcuOptions, String, u16),
     /// Measure the real-time factor over this many seconds of ECU time.
     Bench(EcuOptions, u32),
+    /// Build the native library: the ECU to warm up with, instructions, output path.
+    AotCompile(EcuOptions, u64, PathBuf),
+    /// Run the ECU with and without its native library and compare: instructions, and
+    /// how many between comparisons.
+    AotVerify(EcuOptions, u64, u64),
     /// Read the setpoints over a grid of speed and pedal, for one image or two.
     Maps(MapsOptions),
     /// Catalogue every map and curve descriptor in the flash, read or not.
@@ -206,6 +226,8 @@ pub struct EcuOptions {
     pub status: Vec<(usize, usize, u8)>,
     /// Other nodes on the bus: "abs" (the default), "car" or "none".
     pub peers: String,
+    /// A native library from `aot-compile` to run the firmware with.
+    pub aot: Option<PathBuf>,
 }
 
 /// AN14 code that wakes the ECU: the firmware reads its ignition input there and stays
@@ -272,6 +294,7 @@ fn parse_ecu(
         tio3a: None,
         peers: "abs".into(),
         status: Vec::new(),
+        aot: None,
     };
     let (mut flash, mut args) = (None, Vec::new());
     let mut it = rest.iter().peekable();
@@ -313,6 +336,7 @@ fn parse_ecu(
                 o.peers = value.clone();
             }
             "--status" => o.status.push(parse_status(value)?),
+            "--aot" => o.aot = Some(PathBuf::from(value)),
             "--sensors" => {
                 if !["on", "idle", "off"].contains(&value.as_str()) {
                     return Err(format!("--sensors is on, idle or off, not '{value}'"));
@@ -440,6 +464,54 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 return Err(format!("bench takes no argument '{a}'"));
             }
             Ok(Command::Bench(o, seconds))
+        }
+        "aot-compile" => {
+            let (mut warmup, mut out) = (100_000_000u64, None);
+            let (o, args) = parse_ecu("aot-compile", rest, &mut |opt, value| match opt {
+                "--warmup" => {
+                    let v = value.ok_or("--warmup needs a value")?;
+                    warmup = v.parse().map_err(|_| format!("bad --warmup '{v}'"))?;
+                    Ok(true)
+                }
+                "--out" => {
+                    out = Some(PathBuf::from(value.ok_or("--out needs a path")?));
+                    Ok(true)
+                }
+                _ => Ok(false),
+            })?;
+            if let Some(a) = args.first() {
+                return Err(format!("aot-compile takes no argument '{a}'"));
+            }
+            let out = out.ok_or_else(|| {
+                format!(
+                    "aot-compile needs --out <library.{}>",
+                    aot::LIBRARY_EXTENSION
+                )
+            })?;
+            Ok(Command::AotCompile(o, warmup, out))
+        }
+        "aot-verify" => {
+            let (mut count, mut chunk) = (100_000_000u64, 1000u64);
+            let (o, args) = parse_ecu("aot-verify", rest, &mut |opt, value| match opt {
+                "--max" => {
+                    let v = value.ok_or("--max needs a value")?;
+                    count = v.parse().map_err(|_| format!("bad --max '{v}'"))?;
+                    Ok(true)
+                }
+                "--chunk" => {
+                    let v = value.ok_or("--chunk needs a value")?;
+                    chunk = v.parse().map_err(|_| format!("bad --chunk '{v}'"))?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            })?;
+            if let Some(a) = args.first() {
+                return Err(format!("aot-verify takes no argument '{a}'"));
+            }
+            if o.aot.is_none() {
+                return Err("aot-verify needs --aot <library>".into());
+            }
+            Ok(Command::AotVerify(o, count, chunk))
         }
         "maps" => {
             let mut compare = None;
@@ -820,6 +892,8 @@ pub fn run(cmd: &Command) -> Result<String, String> {
         Command::Serve(o, port, flat_out) => serve(o, *port, *flat_out),
         Command::Sm3(o, bind, port) => sm3(o, bind, *port),
         Command::Bench(o, seconds) => bench(o, *seconds),
+        Command::AotCompile(o, warmup, out) => aot_compile(o, *warmup, out),
+        Command::AotVerify(o, count, chunk) => aot_verify(o, *count, *chunk),
         Command::Maps(o) => maps::maps(o),
         Command::Catalog(o) => catalog::catalog(o),
         Command::Replay(o) => maps::replay(o),
@@ -1072,6 +1146,13 @@ fn sensors(o: &EcuOptions) -> Result<engine::sensors::Sensors, String> {
 
 /// Builds and boots the ECU described by `o`.
 fn boot(o: &EcuOptions) -> Result<Machine, String> {
+    let mut m = power_on(o)?;
+    m.run(o.boot);
+    Ok(m)
+}
+
+/// Builds the ECU described by `o`, at reset, with its native library if it has one.
+fn power_on(o: &EcuOptions) -> Result<Machine, String> {
     let image = read(&o.flash)?;
     let mut chip = Sh7059::new(&image).map_err(|e| format!("{}: {e}", o.flash.display()))?;
     if let Some(path) = &o.eeprom {
@@ -1129,8 +1210,30 @@ fn boot(o: &EcuOptions) -> Result<Machine, String> {
         _ => {}
     }
     let mut m = Machine::new(chip, true);
-    m.run(o.boot);
+    if let Some(lib) = &o.aot {
+        aot::attach(&mut m, lib).map_err(|e| format!("--aot {}: {e}", lib.display()))?;
+    }
     Ok(m)
+}
+
+/// `aot-compile`: runs the ECU as `o` describes for `warmup` instructions, then builds
+/// the native library.
+fn aot_compile(o: &EcuOptions, warmup: u64, out: &std::path::Path) -> Result<String, String> {
+    let mut plain = o.clone();
+    plain.aot = None;
+    let mut m = power_on(&plain)?;
+    let report = aot::compile(&mut m, warmup, out)?;
+    Ok(format!("{report}\n"))
+}
+
+/// `aot-verify`: the ECU as `o` describes, with and without its library, side by side.
+fn aot_verify(o: &EcuOptions, count: u64, chunk: u64) -> Result<String, String> {
+    let lib = o.aot.clone().ok_or("aot-verify needs --aot <library>")?;
+    let mut plain = o.clone();
+    plain.aot = None;
+    let make = || power_on(&plain);
+    let report = aot::verify(&make, &lib, count, chunk)?;
+    Ok(format!("{report}\n"))
 }
 
 fn bench(o: &EcuOptions, seconds: u32) -> Result<String, String> {

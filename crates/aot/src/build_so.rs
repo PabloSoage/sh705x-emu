@@ -1,18 +1,43 @@
-//! Parallel C99 -> native `.so` compiler driver (`clang`).
+//! Builds the generated C into a shared library with clang, one process per file.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
 use crate::discover::Discovery;
 use crate::emit_sh2e;
 
-pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> {
+/// Where clang is: `SH705X_CLANG` if set, else `clang` on the PATH, else (Windows) the
+/// LLVM installer's default folder.
+pub fn clang() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("SH705X_CLANG") {
+        return Ok(PathBuf::from(p));
+    }
+    let works = |p: &Path| {
+        Command::new(p)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let on_path = PathBuf::from("clang");
+    if works(&on_path) {
+        return Ok(on_path);
+    }
+    if cfg!(windows) {
+        let llvm = PathBuf::from(r"C:\Program Files\LLVM\bin\clang.exe");
+        if works(&llvm) {
+            return Ok(llvm);
+        }
+    }
+    Err("clang not found: install LLVM, put clang on the PATH or set SH705X_CLANG".into())
+}
+
+/// Writes the C for `d` and builds it into `out_so`, for the machine it runs on
+/// (`-march=native`). Returns a one-line report.
+pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<String, String> {
+    let clang = clang()?;
     let t0 = Instant::now();
-    let work_dir = out_so
-        .parent()
-        .unwrap_or_else(|| Path::new("/tmp"))
-        .join("sh705x_aot_build");
+    let work_dir = out_so.with_extension("build");
     let _ = std::fs::remove_dir_all(&work_dir);
     std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir {}: {e}", work_dir.display()))?;
 
@@ -49,6 +74,7 @@ pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> 
         let work_dir = &work_dir;
         let tu_names = &tu_names;
         let idx = &idx;
+        let clang = &clang;
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
             handles.push(s.spawn(move || -> Result<(), String> {
@@ -58,7 +84,7 @@ pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> 
                         break;
                     }
                     let name = &tu_names[i];
-                    let mut cmd = Command::new("clang");
+                    let mut cmd = Command::new(clang);
                     cmd.current_dir(work_dir).args(["-O2", "-march=native"]);
                     #[cfg(unix)]
                     cmd.arg("-fPIC");
@@ -86,7 +112,10 @@ pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> 
         }
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err("clang worker panicked".into())))
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("clang worker panicked".into()))
+            })
             .collect()
     });
 
@@ -94,7 +123,7 @@ pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> 
         r?;
     }
 
-    let mut link = Command::new("clang");
+    let mut link = Command::new(&clang);
     link.current_dir(&work_dir)
         .args(["-shared", "-O2", "-march=native", "-o"])
         .arg(out_so);
@@ -110,8 +139,8 @@ pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> 
     }
 
     let clang_ms = t_clang.elapsed().as_millis();
-    eprintln!(
-        "aot compile: {} SH-2E regions ({} blocks) | codegen {} ms, clang ({} threads) {} ms -> {}",
+    let report = format!(
+        "{} regions ({} blocks); C in {} ms, clang ({} threads) in {} ms -> {}",
         d.regions.len(),
         d.blocks.len(),
         codegen_ms,
@@ -121,5 +150,5 @@ pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> 
     );
 
     let _ = std::fs::remove_dir_all(&work_dir);
-    Ok(())
+    Ok(report)
 }

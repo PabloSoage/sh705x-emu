@@ -1,0 +1,24 @@
+[package]
+name = "aot"
+description = "Ahead-of-time recompiler: the firmware's SH-2E code to C, built by clang into a shared library that Machine::run calls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sh2e.workspace = true
+sh7059.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Not the workspace lints: loading the library and calling into it is FFI, so this is the
+# one crate where `unsafe` is allowed. Every other crate keeps `unsafe_code = "forbid"`.
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

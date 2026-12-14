@@ -29,7 +29,7 @@ Usage:
                                [--mass <kg>] [--crr <c>] [--cda <m2>] [--intake <degC, 30>]
                                [--sensor <key=value>]... [--watch <hex RAM address>[:u8]]...
                                [--follow <t,rpm,kmh.csv>] [--every <ms, 100>]
-  All four also take [--eeprom <8 KB dump>] [--can <ID:DATA@MS>]...
+  All four also take [--eeprom <8 KB dump>] [--can <ID:DATA@MS>]... [--aot <library>]
 
 accel plays a pedal against time (CSV with a header, t in s and pedal travel in %) with
 the engine free in gear: its speed comes from the firmware's net torque and the car's load,
@@ -37,7 +37,9 @@ and it prints t,pedal,rpm,kmh,torque,fuel,pedal_ram every 100 ms after --warm (4
 Each --watch adds a column with the f32 (or byte, :u8) at that RAM address. Without --eeprom the
 serial EEPROM reads erased, and the firmware treats what it keeps there as missing; each --can
 adds a frame another node sends every MS ms (hex ID and data), for frames of your own car that
-the firmware checks against its EEPROM; the wheels' frames are always there.
+the firmware checks against its EEPROM; the wheels' frames are always there. --aot runs the
+firmware natively with a library from `sh705x aot-compile` built for the same flash: the same
+results, faster.
 
 --flash defaults to ./flash.bin; supply a flash image of a chip you own.
 
@@ -87,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         opts.millis = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(450);
                         i += 2;
                     }
-                    name @ ("--eeprom" | "--can") => {
+                    name @ ("--eeprom" | "--can" | "--aot") => {
                         opts.car
                             .option(name, args.get(i + 1).map_or("", |s| s.as_str()))?;
                         i += 2;
@@ -115,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         i += 2;
                     }
-                    name @ ("--eeprom" | "--can") => {
+                    name @ ("--eeprom" | "--can" | "--aot") => {
                         car.option(name, args.get(i + 1).map_or("", |s| s.as_str()))?;
                         i += 2;
                     }
@@ -175,7 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .unwrap_or(4200.0);
                         i += 2;
                     }
-                    name @ ("--eeprom" | "--can") => {
+                    name @ ("--eeprom" | "--can" | "--aot") => {
                         opts.car
                             .option(name, args.get(i + 1).map_or("", |s| s.as_str()))?;
                         i += 2;
@@ -217,7 +219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "--crr" => o.c_rr = Some(v.parse().map_err(|_| format!("bad --crr '{v}'"))?),
                     "--sensor" => o.sensors.push(v),
                     "--watch" => o.watch.push(Watch::parse(&v)?),
-                    name @ ("--eeprom" | "--can") => {
+                    name @ ("--eeprom" | "--can" | "--aot") => {
                         o.car.option(name, &v)?;
                     }
                     "--intake" => {

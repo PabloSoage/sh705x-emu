@@ -135,15 +135,63 @@ pub struct Machine {
     resume: Option<u32>,
     /// Routines watched without stopping, if any.
     pub probes: Option<Box<Probes>>,
-    /// Code coverage, if set: one bit per halfword of the flash, set when an instruction
-    /// at that address starts executing (see [`Machine::covered`]).
-    pub coverage: Option<Box<[u64]>>,
+    /// Code coverage, if set (see [`Machine::covered`] and [`Machine::entered`]).
+    pub coverage: Option<Box<Coverage>>,
     /// Optional native AOT execution engine.
     pub aot: Option<Box<dyn AotEngine>>,
 }
 
 /// Flash size covered by [`Machine::coverage`].
 pub const COVERAGE_BYTES: u32 = 0x18_0000;
+
+/// Which flash instructions have run, and which were reached other than by falling
+/// through from the one before: branch and jump targets, interrupt handlers, returns.
+/// One bit per halfword of the flash in each.
+pub struct Coverage {
+    executed: Box<[u64]>,
+    entered: Box<[u64]>,
+    /// Where the last instruction (or branch with its slot) started.
+    last: u32,
+}
+
+impl Coverage {
+    fn new() -> Self {
+        let words = (COVERAGE_BYTES / 2 / 64) as usize;
+        Self {
+            executed: vec![0; words].into_boxed_slice(),
+            entered: vec![0; words].into_boxed_slice(),
+            last: u32::MAX,
+        }
+    }
+
+    #[inline(always)]
+    fn record(&mut self, pc: u32) {
+        if pc < COVERAGE_BYTES {
+            let h = pc / 2;
+            self.executed[(h / 64) as usize] |= 1 << (h % 64);
+            // After an instruction the next one is 2 bytes on; after a branch not taken
+            // too, and after a branch with its slot 4. Anything else was a jump.
+            let d = pc.wrapping_sub(self.last);
+            if d != 2 && d != 4 {
+                self.entered[(h / 64) as usize] |= 1 << (h % 64);
+            }
+        }
+        self.last = pc;
+    }
+
+    fn addresses(bits: &[u64]) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (w, &word) in bits.iter().enumerate() {
+            let mut v = word;
+            while v != 0 {
+                let b = v.trailing_zeros();
+                out.push(((w as u32) * 64 + b) * 2);
+                v &= v - 1;
+            }
+        }
+        out
+    }
+}
 
 impl Machine {
     /// Powers the chip on: the CPU takes its reset vectors from the flash.
@@ -165,24 +213,22 @@ impl Machine {
 
     /// Starts recording which flash instructions execute (slows the run like a watch).
     pub fn enable_coverage(&mut self) {
-        self.coverage = Some(vec![0u64; (COVERAGE_BYTES / 2 / 64) as usize].into_boxed_slice());
+        self.coverage = Some(Box::new(Coverage::new()));
     }
 
     /// The flash addresses whose instruction has executed since coverage was enabled.
     pub fn covered(&self) -> Vec<u32> {
-        let Some(bits) = self.coverage.as_deref() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for (w, &word) in bits.iter().enumerate() {
-            let mut v = word;
-            while v != 0 {
-                let b = v.trailing_zeros();
-                out.push(((w as u32) * 64 + b) * 2);
-                v &= v - 1;
-            }
-        }
-        out
+        self.coverage
+            .as_deref()
+            .map_or_else(Vec::new, |c| Coverage::addresses(&c.executed))
+    }
+
+    /// The flash addresses execution reached other than by falling through, since
+    /// coverage was enabled: branch and jump targets, handlers, returns from interrupts.
+    pub fn entered(&self) -> Vec<u32> {
+        self.coverage
+            .as_deref()
+            .map_or_else(Vec::new, |c| Coverage::addresses(&c.entered))
     }
 
     /// One step: take an interrupt if one is pending and acceptable, then execute one
@@ -253,11 +299,8 @@ impl Machine {
                 self.chip.trace_pc = self.cpu.pc;
                 self.chip.instruction = self.cpu.instructions;
             }
-            if let Some(bits) = self.coverage.as_deref_mut()
-                && self.cpu.pc < COVERAGE_BYTES
-            {
-                let h = self.cpu.pc / 2;
-                bits[(h / 64) as usize] |= 1 << (h % 64);
+            if let Some(c) = self.coverage.as_deref_mut() {
+                c.record(self.cpu.pc);
             }
             self.chip.now = self.cpu.cycles;
             self.cpu.step(&mut self.chip);
@@ -272,10 +315,20 @@ impl Machine {
     /// Runs until `count` more instructions have executed, or the CPU sleeps with no
     /// event left to wake it.
     pub fn run(&mut self, count: u64) {
+        // One test per call: the loop is built twice, so the one without a native engine
+        // carries nothing of it.
         if self.aot.is_some() {
-            self.run_aot(count);
-            return;
+            self.run_loop::<true>(count);
+        } else {
+            self.run_loop::<false>(count);
         }
+        // What the caller changes next (a pin's frequency, say) happens from the cycle
+        // the CPU has reached, whichever engine ran and wherever it stopped.
+        self.chip.now = self.cpu.cycles;
+    }
+
+    #[inline(always)]
+    fn run_loop<const NATIVE: bool>(&mut self, count: u64) {
         let end = self.cpu.instructions + count;
         let mut idle = 0u32;
         if let Some(level) = self.resume.take() {
@@ -306,89 +359,24 @@ impl Machine {
                 }
             }
             if !debugging && !probing && !self.cpu.sleeping {
-                // The common case: straight on until the next chip event, the end, sleep or
-                // an interrupt request. Nothing else can change between two instructions:
-                // a request appears only from an event or from a register the CPU writes,
-                // and both show in `pending` before the next instruction.
-                loop {
-                    self.chip.now = self.cpu.cycles;
-                    self.cpu.step(&mut self.chip);
+                if NATIVE && self.chip.pending.0 == 0 {
+                    // The native engine runs until the next chip event, the end, sleep or
+                    // an interrupt request, as the loop below does, and leaves the event
+                    // to be taken here.
+                    if let Some(mut aot) = self.aot.take() {
+                        aot.run(&mut self.cpu, &mut self.chip, end);
+                        self.aot = Some(aot);
+                    }
                     if self.cpu.cycles >= self.chip.next_event {
                         self.chip.now = self.cpu.cycles;
                         self.chip.advance();
-                        break;
-                    }
-                    if self.cpu.instructions >= end || self.cpu.sleeping || self.chip.pending.0 != 0
-                    {
-                        break;
-                    }
-                }
-            } else if !debugging && !self.cpu.sleeping {
-                // Probing: one instruction at a time, so the PC is checked before each.
-                self.chip.now = self.cpu.cycles;
-                self.cpu.step(&mut self.chip);
-                if self.cpu.cycles >= self.chip.next_event {
-                    self.chip.now = self.cpu.cycles;
-                    self.chip.advance();
-                }
-            } else if !self.execute(level) {
-                break;
-            }
-            // Asleep through a million timer events without a wake-up: give up.
-            idle = if self.cpu.instructions == before {
-                idle + 1
-            } else {
-                0
-            };
-            if idle > 1_000_000 {
-                break;
-            }
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn run_aot(&mut self, count: u64) {
-        let end = self.cpu.instructions + count;
-        let mut idle = 0u32;
-        if let Some(level) = self.resume.take() {
-            self.probe();
-            if !self.execute(level) {
-                return;
-            }
-        }
-        let debugging =
-            self.chip.trace.is_some() || self.chip.watch.is_some() || self.coverage.is_some();
-        let probing = self.probes.is_some();
-        let (entries, mut waiting) = self.probe_state();
-        let low = entries.iter().copied().min().unwrap_or(u32::MAX);
-        let span = entries
-            .iter()
-            .filter(|&&e| e != u32::MAX)
-            .map(|&e| e - low)
-            .max()
-            .unwrap_or(0);
-        while self.cpu.instructions < end {
-            let before = self.cpu.instructions;
-            let level = self.take_interrupt();
-            if probing {
-                let pc = self.cpu.pc;
-                if pc == waiting || (pc.wrapping_sub(low) <= span && entries.contains(&pc)) {
-                    waiting = self.probe_hit();
-                }
-            }
-            if !debugging && !probing && !self.cpu.sleeping {
-                if self.chip.ram_hold_empty()
-                    && self.chip.pending_level() == 0
-                    && let Some(mut aot) = self.aot.take()
-                {
-                    aot.run(&mut self.cpu, &mut self.chip, end);
-                    self.aot = Some(aot);
-                    if self.cpu.cycles >= self.chip.next_event() {
-                        self.chip.set_now(self.cpu.cycles);
-                        self.chip.advance();
                     }
                 } else {
+                    // The common case: straight on until the next chip event, the end,
+                    // sleep or an interrupt request. Nothing else can change between two
+                    // instructions: a request appears only from an event or from a
+                    // register the CPU writes, and both show in `pending` before the next
+                    // instruction.
                     loop {
                         self.chip.now = self.cpu.cycles;
                         self.cpu.step(&mut self.chip);
@@ -406,6 +394,7 @@ impl Machine {
                     }
                 }
             } else if !debugging && !self.cpu.sleeping {
+                // Probing: one instruction at a time, so the PC is checked before each.
                 self.chip.now = self.cpu.cycles;
                 self.cpu.step(&mut self.chip);
                 if self.cpu.cycles >= self.chip.next_event {
@@ -415,6 +404,7 @@ impl Machine {
             } else if !self.execute(level) {
                 break;
             }
+            // Asleep through a million timer events without a wake-up: give up.
             idle = if self.cpu.instructions == before {
                 idle + 1
             } else {
@@ -625,6 +615,11 @@ mod tests {
             before.iter().all(|a| after.contains(a)),
             "bits are only added"
         );
+        // The handler is entered by the interrupt; its second instruction is reached by
+        // falling through.
+        let entered = m.entered();
+        assert!(entered.contains(&0x2000) && !entered.contains(&0x2002));
+        assert!(entered.iter().all(|a| after.contains(a)));
     }
 
     #[test]

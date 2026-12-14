@@ -209,6 +209,7 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
     o.car.wire(&mut chip, &road)?;
 
     let mut m = Machine::new(chip, true);
+    o.car.attach(&mut m)?;
     let wiring = Wiring {
         torque_at: Some(addrs.net_trq),
         quantity_at: Some(addrs.fuel_requested),

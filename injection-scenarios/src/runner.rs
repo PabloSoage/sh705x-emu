@@ -144,17 +144,30 @@ pub struct CarInputs {
     pub eeprom: Option<String>,
     /// Frames from the car's other nodes, besides the wheels': (frame, period ms).
     pub can: Vec<(sh7059::hcan::Frame, f64)>,
+    /// Not an input of the car: the native library (`sh705x aot-compile`) to run the
+    /// firmware with, carried here because every command takes these options.
+    pub aot: Option<String>,
 }
 
 impl CarInputs {
-    /// Takes `--eeprom <path>` and `--can <ID:DATA@MS>`; false for any other option.
+    /// Takes `--eeprom <path>`, `--can <ID:DATA@MS>` and `--aot <library>`; false for any
+    /// other option.
     pub fn option(&mut self, name: &str, value: &str) -> Result<bool, String> {
         match name {
             "--eeprom" => self.eeprom = Some(value.to_string()),
             "--can" => self.can.push(engine::bus::parse_periodic(value)?),
+            "--aot" => self.aot = Some(value.to_string()),
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Gives `m` the native library, if there is one. Same results as without it, faster.
+    pub fn attach(&self, m: &mut Machine) -> Result<(), String> {
+        if let Some(lib) = &self.aot {
+            aot::attach(m, std::path::Path::new(lib)).map_err(|e| format!("--aot {lib}: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Wires the EEPROM, if given, and the board's status chips after it (as the board has
@@ -246,6 +259,7 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
     opts.car.wire(&mut chip, &road)?;
 
     let mut m = Machine::new(chip, true);
+    opts.car.attach(&mut m)?;
     let wiring = Wiring {
         torque_at: Some(addrs.net_trq),
         quantity_at: Some(addrs.fuel_requested),

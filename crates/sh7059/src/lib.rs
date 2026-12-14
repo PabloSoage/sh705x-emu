@@ -24,7 +24,7 @@ mod machine;
 pub mod pins;
 pub mod sci;
 
-pub use machine::{AotEngine, Call, Machine, Probes, Stop};
+pub use machine::{AotEngine, Call, Coverage, Machine, Probes, Stop};
 use sh2e::Bus;
 use std::fmt;
 

@@ -14,3 +14,4 @@ sh7059 = { path = "../crates/sh7059" }
 engine = { path = "../crates/engine" }
 board = { path = "../crates/board" }
 bridge = { path = "../crates/bridge" }
+aot = { path = "../crates/aot" }

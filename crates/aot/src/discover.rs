@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use sh2e::decode::{DECODE, Op, sdisp12, simm8};
-use sh7059::{Machine, ROM_SIZE};
+use sh7059::ROM_SIZE;
 
 #[derive(Clone, Debug)]
 pub struct DecodedInsn {
@@ -32,6 +32,8 @@ pub struct Discovery {
     pub blocks: BTreeMap<u32, BasicBlock>,
     pub regions: Vec<Region>,
     pub pc_to_region: BTreeMap<u32, usize>,
+    /// The flash it was found in (see [`crate::abi::rom_hash`]).
+    pub rom_hash: u64,
 }
 
 #[inline]
@@ -48,7 +50,12 @@ fn read_u16_rom(rom: &[u8], addr: u32) -> Option<u16> {
 fn read_u32_rom(rom: &[u8], addr: u32) -> Option<u32> {
     let a = addr as usize;
     if (addr & 3) == 0 && a + 4 <= rom.len() {
-        Some(u32::from_be_bytes([rom[a], rom[a + 1], rom[a + 2], rom[a + 3]]))
+        Some(u32::from_be_bytes([
+            rom[a],
+            rom[a + 1],
+            rom[a + 2],
+            rom[a + 3],
+        ]))
     } else {
         None
     }
@@ -111,7 +118,10 @@ fn discover_pass(
                     break;
                 };
                 let sop = DECODE[sc as usize];
-                if matches!(op, Op::Bra | Op::Bsr | Op::Braf | Op::Bsrf | Op::Jmp | Op::Jsr | Op::Rts | Op::Rte) {
+                if matches!(
+                    op,
+                    Op::Bra | Op::Bsr | Op::Braf | Op::Bsrf | Op::Jmp | Op::Jsr | Op::Rts | Op::Rte
+                ) {
                     covered_insns.insert(slot_pc);
                 }
                 Some((sc, sop))
@@ -207,8 +217,11 @@ fn discover_pass(
     }
 }
 
-pub fn discover_firmware(m: &Machine, covered_pcs: &[u32]) -> Discovery {
-    let rom = m.chip.rom();
+/// Finds the code in `rom`: from the vectors (at 0 and at `vbr`), the direct branch
+/// targets and code pointers in literal pools, and what a run of the firmware executed
+/// (`covered`) and jumped to (`entered`). Every entered address starts a block of its own,
+/// so a computed jump or a return from an interrupt lands on native code.
+pub fn discover_firmware(rom: &[u8], vbr: u32, covered_pcs: &[u32], entered: &[u32]) -> Discovery {
     let mut visited_starts = BTreeSet::new();
     let mut worklist = VecDeque::new();
     let mut blocks = BTreeMap::new();
@@ -221,7 +234,7 @@ pub fn discover_firmware(m: &Machine, covered_pcs: &[u32]) -> Discovery {
     if let Some(man_pc) = read_u32_rom(rom, 8) {
         push_seed(&mut visited_starts, &mut worklist, man_pc);
     }
-    for vec_base in [0u32, m.cpu.vbr] {
+    for vec_base in [0u32, vbr] {
         for v in 0..256u32 {
             if let Some(handler) = read_u32_rom(rom, vec_base.wrapping_add(v * 4)) {
                 push_seed(&mut visited_starts, &mut worklist, handler);
@@ -249,7 +262,13 @@ pub fn discover_firmware(m: &Machine, covered_pcs: &[u32]) -> Discovery {
         }
     }
 
-    discover_pass(rom, &mut visited_starts, &mut worklist, &mut blocks, &mut covered_insns);
+    discover_pass(
+        rom,
+        &mut visited_starts,
+        &mut worklist,
+        &mut blocks,
+        &mut covered_insns,
+    );
 
     // Seed any warmup-executed PC not already covered by a discovered block
     for &pc in covered_pcs {
@@ -257,7 +276,16 @@ pub fn discover_firmware(m: &Machine, covered_pcs: &[u32]) -> Discovery {
             push_seed(&mut visited_starts, &mut worklist, pc);
         }
     }
-    discover_pass(rom, &mut visited_starts, &mut worklist, &mut blocks, &mut covered_insns);
+    for &pc in entered {
+        push_seed(&mut visited_starts, &mut worklist, pc);
+    }
+    discover_pass(
+        rom,
+        &mut visited_starts,
+        &mut worklist,
+        &mut blocks,
+        &mut covered_insns,
+    );
 
     // Group blocks into regions (up to 16 blocks per region)
     let mut assigned = BTreeSet::new();
@@ -304,5 +332,6 @@ pub fn discover_firmware(m: &Machine, covered_pcs: &[u32]) -> Discovery {
         blocks,
         regions,
         pc_to_region,
+        rom_hash: crate::abi::rom_hash(rom),
     }
 }

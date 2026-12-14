@@ -20,6 +20,7 @@ engine = { path = "crates/engine" }
 bridge = { path = "crates/bridge" }
 session = { path = "crates/session" }
 plugins = { path = "crates/plugins" }
+aot = { path = "crates/aot" }
 
 [profile.release]
 lto = "fat"

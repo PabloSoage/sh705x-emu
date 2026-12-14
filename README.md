@@ -117,6 +117,13 @@ second, which makes it a reference oracle rather than an emulator.
 
   The Ryzen figures are medians: nine runs of `bench` (five seconds of ECU time each),
   three of `plant` (15 seconds, boot included).
+
+  **Faster still, natively:** `sh705x aot-compile` compiles the firmware to C and builds
+  it with clang into a library for your machine; `--aot <library>` on any command (and in
+  `injection-scenarios`) then runs it natively between chip events, peripheral accesses
+  included, with the interpreter's results cycle for cycle (`aot-verify` checks it). On the
+  Ryzen, at 800 rpm: 7.8 times real time instead of 4.7, the same instructions. See
+  [`crates/aot`](crates/aot/README.md).
 - **The engine runs on the firmware's torque** (`sh705x plant`): a simulated crank turns
   with the torque the firmware asks for, and its idle governor settles at 750 rpm, 12 N·m
   and 7.0 mm³ a stroke, as the car does at warm idle. The SCV current loop and the EGR,
@@ -147,6 +154,7 @@ second, which makes it a reference oracle rather than an emulator.
 | `crates/engine` | The simulated engine: crank and cam wheels, sensors with the firmware's A/D curves, the MAF, periodic frames of other CAN nodes |
 | `crates/bridge` | The CAN bus as a diagnostic tool sees it, in virtual or real time; ISO-TP; an ELM327; a TCP server; an emulated Scanmatik SM3 |
 | `crates/j2534` | `sh705x_j2534.dll`: a J2534 pass-thru DLL whose adapter is the emulated SM3, for GDS2 and other Windows tools; ISO 15765 on this side |
+| `crates/aot` | The firmware compiled ahead of time to C and built by clang into a shared library that `Machine::run` calls; the one crate with `unsafe` (FFI) |
 | `crates/sh705x` | Command-line front end |
 | `crates/session` | The ECU as an interactive front end drives it: wired into its car, the plants around it, run a slice, a tooth or an edge at a time, the history the engine view draws, and the maps it reads (traced, decoded, their call sites read, their inputs named) |
 | `crates/gui` | `sh705x-gui`: a load screen for the images, then registers, code with breakpoints, memory, CAN, interrupts, the engine (speed, sensors in physical units, and the plants) and an ELM327 console, live (egui) |
