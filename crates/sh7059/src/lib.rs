@@ -170,6 +170,9 @@ pub enum Level {
     /// The level the last edge of [`Sh7059::stimulus`] on this pin left (low before any):
     /// a timer input pin the firmware also reads as a port bit.
     Pin(pins::Pin),
+    /// A free-running square wave, this many CPU cycles high and as many low, low from
+    /// cycle 0: a heartbeat from another chip on the board.
+    Square(u64),
 }
 
 /// Most wires a chip takes.
@@ -521,6 +524,7 @@ impl Sh7059 {
                     Level::Fixed(h) => h,
                     Level::SciData(k) => self.sci.ch[k].peer.data_out(),
                     Level::Pin(pin) => self.pin_levels.iter().any(|&(q, h)| q == pin && h),
+                    Level::Square(half) => (self.now / half.max(1)) % 2 == 1,
                 };
                 *b = if high { *b | m } else { *b & !m };
             }
@@ -1023,6 +1027,25 @@ mod tests {
         c.write32(0, 0xFFFF_FFFF);
         assert_eq!(c.read32(0), 0x0000_1000);
         assert_eq!(c.rom_writes, 1);
+    }
+
+    #[test]
+    fn a_square_wave_input_toggles_with_time() {
+        let mut c = chip();
+        c.inputs.push(InputPin {
+            dr: 0xFFFF_F76C,
+            ior: 0xFFFF_F766,
+            bit: 10,
+            level: Level::Square(1000),
+        });
+        let pj10 = |c: &mut Sh7059| c.read16(0xFFFF_F76C) & 0x0400 != 0;
+        assert!(!pj10(&mut c), "low from cycle 0");
+        c.now = 1000;
+        assert!(pj10(&mut c));
+        c.now = 1999;
+        assert!(pj10(&mut c));
+        c.now = 2000;
+        assert!(!pj10(&mut c));
     }
 
     #[test]

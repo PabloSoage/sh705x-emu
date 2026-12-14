@@ -206,6 +206,12 @@ pub const PBIOR: u32 = 0xFFFF_F730;
 /// Port J I/O register.
 pub const PJIOR: u32 = 0xFFFF_F766;
 
+/// Half period of the heartbeat on PJ10, ms: the middle of the 4 to 12 ms the firmware
+/// accepts [SUP].
+pub const HEARTBEAT_HALF_MS: u64 = 8;
+/// CPU cycles in a millisecond at 80 MHz.
+const CYCLES_PER_MS: u64 = 80_000;
+
 /// Puts the status chips ([`status`]) on SCI3 and SCI4, beside any EEPROMs already
 /// there, and the board's other inputs the firmware checks its outputs with:
 /// - SCI3: the chip on PJ1 reports the throttle driver on in bit 6 while PA11 is low;
@@ -216,6 +222,11 @@ pub const PJIOR: u32 = 0xFFFF_F766;
 /// - PA4 reads TIO3A: the firmware captures GR3A on both edges of TIO3A and reads PA4 in
 ///   the capture interrupt to know which edge it was, to add up the time high and low
 ///   of a PWM input [DER]. It follows whatever drives `Pin::Tio(3, 0)`.
+/// - PJ10 toggles every [`HEARTBEAT_HALF_MS`] ms: a heartbeat the firmware watches each
+///   millisecond (0x05D198). It wants a change every 4 to 12 of its passes; a line that
+///   stays put or toggles faster sets P060A, the monitoring processor's fault [DER]. Who
+///   drives it on the board (the monitoring chip) and at what rate is not known: the
+///   middle of the window is taken [SUP].
 ///
 /// On a channel with no EEPROM the data line reads low when no chip drives it, as it
 /// did with nothing there ([`sh7059::sci::Fixed`]`(0)`).
@@ -277,6 +288,12 @@ pub fn wire_status(chip: &mut sh7059::Sh7059) {
         (PJDR, PJIOR, 15, Level::Fixed(true)),
         (PBDR, PBIOR, 11, Level::SciData(4)),
         (PADR, PAIOR, 4, Level::Pin(sh7059::pins::Pin::Tio(3, 0))),
+        (
+            PJDR,
+            PJIOR,
+            10,
+            Level::Square(HEARTBEAT_HALF_MS * CYCLES_PER_MS),
+        ),
     ] {
         chip.inputs.push(InputPin {
             dr,
