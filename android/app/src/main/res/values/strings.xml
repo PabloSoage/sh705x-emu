@@ -6,6 +6,11 @@
     <string name="pick_flash">Flash dump…</string>
     <string name="pick_eeprom">EEPROM dump (optional)…</string>
     <string name="picked">%1$s (%2$d bytes)</string>
+    <string name="pick_native">Native code (optional)…</string>
+    <string name="native_none">None</string>
+    <string name="native_hint">A library built on a computer for this flash and this phone (sh705x aot-compile --target android-arm64): the firmware runs faster, with the same results. It is copied into the app\'s own storage.</string>
+    <string name="native_on">Native code</string>
+    <string name="native_off">Native code: off (something needs every instruction: the maps, a breakpoint, a plugin\'s probes)</string>
     <string name="power_on">Power on</string>
     <string name="no_firmware">No firmware comes with the app: the dumps are read from your storage into memory and never copied or sent anywhere.</string>
 

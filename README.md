@@ -123,8 +123,10 @@ second, which makes it a reference oracle rather than an emulator.
   **Faster still, natively:** `sh705x aot-compile` compiles the firmware to C and builds
   it with clang into a library for your machine; `--aot <library>` on any command (and in
   `sh705x-gui` and `injection-scenarios`) then runs it natively between chip events,
-  peripheral accesses included, with the interpreter's results cycle for cycle (`aot-verify` checks it). On the
-  Ryzen, at 800 rpm: 7.8 times real time instead of 4.7, the same instructions. See
+  peripheral accesses included, with the interpreter's results cycle for cycle
+  (`aot-verify` checks it). On the Ryzen, at 800 rpm: 7.8 times real time instead of 4.7,
+  the same instructions. For the Android app, `--target android-arm64` builds the library
+  with the NDK, and the app loads it from its load screen. See
   [`crates/aot`](crates/aot/README.md).
 - **The engine runs on the firmware's torque** (`sh705x plant`): a simulated crank turns
   with the torque the firmware asks for, and its idle governor settles at 750 rpm, 12 N·m

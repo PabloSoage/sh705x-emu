@@ -27,6 +27,21 @@ looked for in `SH705X_CLANG`, then on the PATH, then (Windows) in
 `C:\Program Files\LLVM\bin`. A library records the flash it was compiled from and only
 loads with that flash, and with this version of the interface.
 
+### On Android
+
+The phone has no compiler, so its library is built on a computer with the Android NDK
+(`ANDROID_NDK_HOME`, else the newest NDK in the SDK):
+
+```sh
+sh705x aot-compile --flash ecu.bin --rpm 800 --target android-arm64 --out ecu-arm64.so
+# android-x86_64 for the emulator or a Chromebook
+```
+
+Copy it to the phone and choose it on the app's load screen ("Native code (optional)…").
+The app copies it into its own storage, read-only, and loads it from there; the status
+line then says "Native code", or "Native code: off" while the maps view, a breakpoint or a
+plugin's probes need every instruction.
+
 ## How it works
 
 - **Finding the code** (`discover.rs`): the warm-up runs the ECU (as the command's

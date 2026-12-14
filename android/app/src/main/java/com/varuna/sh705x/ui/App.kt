@@ -3,6 +3,7 @@ package com.varuna.sh705x.ui
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import java.io.File
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -82,6 +83,28 @@ private val PANELS = listOf(
 /** A dump picked from the phone's storage: its name and bytes, in memory only. */
 class Picked(val name: String, val bytes: ByteArray)
 
+/** A native library picked from the phone's storage: its name, size and the app's own copy. */
+class PickedLibrary(val name: String, val size: Long, val path: String)
+
+/**
+ * Copies the library at [uri] into the app's own storage, where it can be loaded: under a name
+ * of its own each time (a library loaded once stays loaded under its path), read-only, and the
+ * copies of earlier picks removed.
+ */
+private suspend fun copyLibrary(context: Context, uri: Uri): PickedLibrary = withContext(Dispatchers.IO) {
+    val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        ?: uri.lastPathSegment.orEmpty()
+    val dir = File(context.filesDir, "native").apply { mkdirs() }
+    dir.listFiles()?.forEach { it.delete() }
+    val file = File(dir, "fw-${System.currentTimeMillis()}.so")
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        file.outputStream().use { input.copyTo(it) }
+    }
+    file.setReadOnly()
+    PickedLibrary(name, file.length(), file.absolutePath)
+}
+
 private suspend fun read(context: Context, uri: Uri): Picked = withContext(Dispatchers.IO) {
     val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
         ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
@@ -97,6 +120,7 @@ fun App(theme: ThemeChoice, onTheme: (ThemeChoice) -> Unit) {
     val scope = rememberCoroutineScope()
     var flash by remember { mutableStateOf<Picked?>(null) }
     var eeprom by remember { mutableStateOf<Picked?>(null) }
+    var library by remember { mutableStateOf<PickedLibrary?>(null) }
     var on by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var frame by remember { mutableStateOf(Frame.EMPTY) }
@@ -107,6 +131,9 @@ fun App(theme: ThemeChoice, onTheme: (ThemeChoice) -> Unit) {
     }
     val pickEeprom = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch { eeprom = read(context, uri) }
+    }
+    val pickLibrary = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch { library = copyLibrary(context, uri) }
     }
 
     // Out of sight, the ECU pauses rather than run on in the background.
@@ -135,13 +162,16 @@ fun App(theme: ThemeChoice, onTheme: (ThemeChoice) -> Unit) {
                 Load(
                     flash = flash,
                     eeprom = eeprom,
+                    library = library,
                     error = error,
                     onFlash = { pickFlash.launch(arrayOf("*/*")) },
                     onEeprom = { pickEeprom.launch(arrayOf("*/*")) },
+                    onLibrary = { pickLibrary.launch(arrayOf("*/*")) },
+                    onNoLibrary = { library = null },
                     onPowerOn = {
                         val f = flash ?: return@Load
                         scope.launch {
-                            val e = withContext(Dispatchers.Default) { Native.open(f.bytes, eeprom?.bytes, null) }
+                            val e = withContext(Dispatchers.Default) { Native.open(f.bytes, eeprom?.bytes, library?.path) }
                             if (e.isEmpty()) {
                                 // The plugins set to load at power-on.
                                 val bad = withContext(Dispatchers.IO) {
@@ -232,9 +262,12 @@ private fun Updates() {
 private fun Load(
     flash: Picked?,
     eeprom: Picked?,
+    library: PickedLibrary?,
     error: String?,
     onFlash: () -> Unit,
     onEeprom: () -> Unit,
+    onLibrary: () -> Unit,
+    onNoLibrary: () -> Unit,
     onPowerOn: () -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
@@ -246,6 +279,13 @@ private fun Load(
             OutlinedButton(onClick = onEeprom) {
                 Text(eeprom?.let { stringResource(R.string.picked, it.name, it.bytes.size) } ?: stringResource(R.string.pick_eeprom))
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = onLibrary) {
+                    Text(library?.let { stringResource(R.string.picked, it.name, it.size.toInt()) } ?: stringResource(R.string.pick_native))
+                }
+                if (library != null) OutlinedButton(onClick = onNoLibrary) { Text(stringResource(R.string.native_none)) }
+            }
+            Text(stringResource(R.string.native_hint), style = MaterialTheme.typography.bodySmall)
             Button(onClick = onPowerOn, enabled = flash != null) { Text(stringResource(R.string.power_on)) }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Text(stringResource(R.string.no_firmware), style = MaterialTheme.typography.bodySmall)
@@ -272,6 +312,12 @@ private fun Engine(frame: Frame, window: Int, onWindow: (Int) -> Unit, onOff: ()
         ),
         style = MaterialTheme.typography.bodyMedium,
     )
+    frame.native?.let { on ->
+        Text(
+            stringResource(if (on) R.string.native_on else R.string.native_off),
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
     Native.stop().takeIf { it.isNotEmpty() }?.let {
         Text(stringResource(R.string.stopped_by, it), color = MaterialTheme.colorScheme.error)
     }

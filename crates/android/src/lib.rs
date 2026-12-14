@@ -425,6 +425,18 @@ mod tests {
     }
 
     #[test]
+    fn a_library_that_does_not_load_is_named() {
+        let Some(img) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
+        let lib = std::env::temp_dir().join("sh705x-android-not-a-library.so");
+        std::fs::write(&lib, b"not a library").unwrap();
+        let e = Live::open(&img, None, Some(&lib)).err().expect("refused");
+        assert!(e.starts_with("native code: "), "{e}");
+    }
+
+    #[test]
     fn the_traces_are_named_with_their_units() {
         let t = traces();
         assert_eq!(t.lines().count(), TRACES.len());

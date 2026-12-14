@@ -5,7 +5,7 @@ package com.varuna.sh705x
  * read in place:
  *
  * - [HEADER] numbers: ECU time (µs), crank angle, rpm, real-time factor, running, speed,
- *   plants, the number of columns, the number of pulses;
+ *   plants, the number of columns, the number of pulses, native code (-1 none, 0 off, 1 on);
  * - the columns, [COLUMN] numbers each: the time of the column's last sample, its crank
  *   angle, then each trace's minimum and maximum over the column, so a move faster than a
  *   column still shows;
@@ -43,6 +43,9 @@ class Frame(private val raw: DoubleArray) {
     /** Channel 8 pulses. */
     val pulses: Int get() = raw[8].toInt()
 
+    /** The firmware runs as native code: null without a library, false while something needs every instruction. */
+    val native: Boolean? get() = raw[9].takeIf { it >= 0.0 }?.let { it > 0.0 }
+
     /** Time of column [c]'s last sample, µs. */
     fun time(c: Int): Double = raw[HEADER + c * COLUMN]
 
@@ -78,6 +81,6 @@ class Frame(private val raw: DoubleArray) {
         const val PLANTS_TURNING = 2
 
         /** Nothing running yet. */
-        val EMPTY = Frame(DoubleArray(HEADER) { if (it == 1) Double.NaN else 0.0 })
+        val EMPTY = Frame(DoubleArray(HEADER) { if (it == 1) Double.NaN else if (it == 9) -1.0 else 0.0 })
     }
 }

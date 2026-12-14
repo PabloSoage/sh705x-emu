@@ -6,6 +6,11 @@
     <string name="pick_flash">Volcado de la flash…</string>
     <string name="pick_eeprom">Volcado de la EEPROM (opcional)…</string>
     <string name="picked">%1$s (%2$d bytes)</string>
+    <string name="pick_native">Código nativo (opcional)…</string>
+    <string name="native_none">Ninguno</string>
+    <string name="native_hint">Una biblioteca compilada en un ordenador para esta flash y este móvil (sh705x aot-compile --target android-arm64): el firmware va más rápido, con los mismos resultados. Se copia al almacenamiento propio de la app.</string>
+    <string name="native_on">Código nativo</string>
+    <string name="native_off">Código nativo: apagado (algo necesita cada instrucción: los mapas, un punto de parada, las sondas de un plugin)</string>
     <string name="power_on">Encender</string>
     <string name="no_firmware">La app no trae ningún firmware: los volcados se leen de tu almacenamiento a memoria y no se copian ni se envían a ningún sitio.</string>
 
