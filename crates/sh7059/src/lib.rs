@@ -23,6 +23,7 @@ pub mod intc;
 mod machine;
 pub mod pins;
 pub mod sci;
+pub mod wdt;
 
 pub use machine::{AotEngine, Call, Coverage, Machine, Probes, Stop};
 use sh2e::Bus;
@@ -43,6 +44,14 @@ pub const IO_SIZE: usize = 0x4000;
 
 /// H-UDI instruction register SDIR; the status register SDSR follows it.
 pub const HUDI_SDIR: u32 = 0xFFFF_F7C0;
+
+/// System control register 1 (27.2.2): RAME and AUDSRST, H'01 after reset.
+pub const SYSCR1: u32 = 0xFFFF_F708;
+/// System control register 2 (27.2.3): the module stop bits of the UBC (0), FPU (1),
+/// H-UDI (2) and AUD (3); H'01 after reset. Written only as a word with H'3C in its upper
+/// byte (27.2.4), read as a byte at the next address; bits 7 to 4 read 0, and MSTOP1,
+/// once set, stays set until a power-on reset.
+pub const SYSCR2: u32 = 0xFFFF_F70A;
 
 /// A flash image that cannot be loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +197,7 @@ enum Periph {
     Atu,
     Dmac,
     Hcan,
+    Wdt,
 }
 
 impl Periph {
@@ -200,6 +210,7 @@ impl Periph {
             Periph::Atu => (atu::BASE, atu::END),
             Periph::Dmac => (dmac::BASE, dmac::END),
             Periph::Hcan => (hcan::BASE, hcan::END),
+            Periph::Wdt => (wdt::BASE, wdt::END),
         };
         ((b - IO_BASE) as usize, (e - b) as usize)
     }
@@ -219,6 +230,8 @@ fn periph_at(addr: u32) -> Option<Periph> {
         Some(Periph::Dmac)
     } else if (hcan::BASE..hcan::END).contains(&addr) {
         Some(Periph::Hcan)
+    } else if (wdt::BASE..wdt::END).contains(&addr) {
+        Some(Periph::Wdt)
     } else {
         None
     }
@@ -264,6 +277,8 @@ pub struct Sh7059 {
     pub now: u64,
     /// Compare match timer.
     pub cmt: cmt::Cmt,
+    /// Watchdog timer.
+    pub wdt: wdt::Wdt,
     /// Serial communication interface.
     pub sci: sci::Sci,
     /// A/D converter.
@@ -323,6 +338,7 @@ impl Sh7059 {
             rom_writes: 0,
             now: 0,
             cmt: cmt::Cmt::default(),
+            wdt: wdt::Wdt::default(),
             sci: sci::Sci::default(),
             adc: adc::Adc::default(),
             atu: atu::Atu::default(),
@@ -612,6 +628,11 @@ impl Sh7059 {
                     self.io[o..o + N].copy_from_slice(&bytes);
                     self.dmac.load(self.now, addr, &before, &mut self.io);
                     self.update_interrupts();
+                } else if periph_at(addr) == Some(Periph::Wdt) {
+                    // Keyed word writes (13.2.4): the model reads the word, not a diff.
+                    self.wdt.write(self.now, addr, &bytes);
+                    self.store_regs(Periph::Wdt);
+                    self.update_interrupts();
                 } else if let Some(p) = periph_at(addr) {
                     self.store_regs(p);
                     let (b, len) = p.span();
@@ -623,12 +644,19 @@ impl Sh7059 {
                         Periph::Cmt => self.cmt.load(self.now, before, after),
                         Periph::Sci => self.sci.load(self.now, before, after),
                         Periph::Adc => self.adc.load(self.now, before, after),
-                        Periph::Atu | Periph::Dmac | Periph::Hcan => {
+                        Periph::Atu | Periph::Dmac | Periph::Hcan | Periph::Wdt => {
                             unreachable!("handled above")
                         }
                     }
                     self.store_regs(p);
                     self.update_interrupts();
+                } else if (SYSCR2..SYSCR2 + 2).contains(&addr) {
+                    // Only a keyed word write takes; byte writes are ignored.
+                    if N == 2 && bytes[0] == 0x3C {
+                        let mstop1 = self.io[o + 1] & 0x02;
+                        self.io[o] = 0;
+                        self.io[o + 1] = (bytes[1] & 0x0F) | mstop1;
+                    }
                 } else {
                     self.write_plain(addr, o, bytes);
                     if (intc::IPR_BASE..intc::IPR_END).contains(&addr) {
@@ -649,9 +677,11 @@ impl Sh7059 {
         // [SUP]. The boot loader reads SDSR to tell the chip variant.
         let h = (HUDI_SDIR - IO_BASE) as usize;
         self.io[h..h + 4].copy_from_slice(&[0xE0, 0x00, 0x0F, 0x01]);
+        self.io[(SYSCR1 - IO_BASE) as usize] = 0x01;
+        self.io[(SYSCR2 + 1 - IO_BASE) as usize] = 0x01;
         self.cmt.ch[0].cor = 0xFFFF;
         self.cmt.ch[1].cor = 0xFFFF;
-        for p in [Periph::Cmt, Periph::Sci, Periph::Adc] {
+        for p in [Periph::Cmt, Periph::Sci, Periph::Adc, Periph::Wdt] {
             self.store_regs(p);
         }
         self.atu.reset(&mut self.io);
@@ -672,6 +702,7 @@ impl Sh7059 {
             Periph::Cmt => self.cmt.store(self.now, regs),
             Periph::Sci => self.sci.store(regs),
             Periph::Adc => self.adc.store(regs),
+            Periph::Wdt => self.wdt.store(self.now, regs),
             Periph::Atu | Periph::Dmac | Periph::Hcan => unreachable!(),
         }
     }
@@ -682,6 +713,7 @@ impl Sh7059 {
     pub fn advance(&mut self) {
         self.take_edges();
         self.cmt.advance(self.now);
+        self.wdt.advance(self.now);
         self.sci.advance(self.now);
         self.adc.advance(self.now);
         self.atu.advance(self.now, &mut self.io);
@@ -850,11 +882,16 @@ impl Sh7059 {
                     intc::offer(ipr, intc::HCAN[ch][k], &mut best);
                 }
             }
+            // ITI (224) comes between HCAN0 (220-223) and HCAN1 (228-231).
+            if ch == 0 && self.wdt.requesting() {
+                intc::offer(ipr, intc::ITI, &mut best);
+            }
         }
         self.pending = best;
         self.next_event = self
             .cmt
             .next_event()
+            .min(self.wdt.next_event())
             .min(self.sci.next_event())
             .min(self.adc.next_event())
             .min(self.atu.next_event())
@@ -986,6 +1023,41 @@ mod tests {
         c.write32(0, 0xFFFF_FFFF);
         assert_eq!(c.read32(0), 0x0000_1000);
         assert_eq!(c.rom_writes, 1);
+    }
+
+    #[test]
+    fn syscr2_takes_only_keyed_words_and_reads_its_four_bits() {
+        let mut c = chip();
+        assert_eq!(c.read8(SYSCR2 + 1), 0x01, "UBC stopped after reset");
+        assert_eq!(c.read8(SYSCR1), 0x01);
+        // As the firmware at 0x96B4: H'3C88; bit 7 is reserved and reads 0.
+        c.write16(SYSCR2, 0x3C88);
+        assert_eq!(c.read8(SYSCR2 + 1), 0x08);
+        c.write8(SYSCR2 + 1, 0x00);
+        c.write16(SYSCR2, 0x1204);
+        assert_eq!(c.read8(SYSCR2 + 1), 0x08, "byte and unkeyed writes ignored");
+        // MSTOP1 (FPU) stays set once set.
+        c.write16(SYSCR2, 0x3C02);
+        c.write16(SYSCR2, 0x3C04);
+        assert_eq!(c.read8(SYSCR2 + 1), 0x06);
+    }
+
+    #[test]
+    fn the_watchdog_counts_and_sets_ovf_in_interval_mode() {
+        let mut c = chip();
+        c.write16(wdt::BASE, 0x5A00);
+        c.write16(wdt::BASE, 0xA53D);
+        assert_eq!(c.read8(wdt::BASE), 0x3D);
+        // 256 counts of φ/1024 later the chip has an event there, and OVF reads set.
+        assert_eq!(c.next_event, 256 * 1024);
+        c.now = c.next_event;
+        c.advance();
+        assert_eq!(c.read8(wdt::BASE), 0xBD);
+        assert_eq!(
+            c.pending,
+            (0, 0),
+            "ITI at level 0 (IPRL) does not interrupt"
+        );
     }
 
     #[test]

@@ -104,6 +104,13 @@ pub const HCAN: [[Source; 4]; 2] = {
     t
 };
 
+/// ITI, the watchdog timer's interval interrupt: vector 224, IPRL bits 7..4.
+pub const ITI: Source = Source {
+    vector: 224,
+    ipr: 11,
+    shift: 4,
+};
+
 /// The priority level of `src` given the 24 IPR bytes.
 pub fn level(ipr: &[u8], src: Source) -> u32 {
     let r = u16::from_be_bytes([ipr[2 * src.ipr], ipr[2 * src.ipr + 1]]);
