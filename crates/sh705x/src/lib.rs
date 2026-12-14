@@ -70,8 +70,9 @@ commands:
           physical units, as the ECU reports it (coolant=90, rail=30, battery=13.8...;
           an unknown key lists them all; maf is g/s, a square wave on TI0C); --adc
           sets a raw code and --maf-hz the MAF frequency on top of all that;
-          --tio3a puts a PWM signal on TIO3A (PA4), which the firmware times
-          on both edges and turns into a duty in percent at 0xFFFEB914; the ABS
+          --tio3a puts a PWM signal on TIO3A (PA4), the alternator's F-terminal
+          (field duty), which the firmware times on both edges and turns into a
+          duty in percent at 0xFFFEB914 and identifier 0x114D; the ABS
           sends its frame 0x1E9 on the bus unless --peers none; --peers car adds the
           car's other nodes as they send standing still; --status 4.1=FF has a status
           chip report a byte (SCI3 chips 0 and 1 on PJ1 and PJ0, SCI4 on PD5 and PD6;

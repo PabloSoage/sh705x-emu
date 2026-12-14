@@ -78,8 +78,10 @@ second, which makes it a reference oracle rather than an emulator.
 - **A PWM input on TIO3A:** the firmware captures GR3A on both edges of TIO3A and reads
   the pin on PA4 in the interrupt to tell high from low, adding up each. `--tio3a
   100:25` puts a 100 Hz, 25 % signal there, and the firmware computes 25 % from it
-  (75 % at 75 %, checked by `crates/sh705x/tests/pwm_input.rs` against a dump). Which
-  of the car's signals comes in there is not known yet.
+  (75 % at 75 %, checked by `crates/sh705x/tests/pwm_input.rs` against a dump). It is
+  the alternator's F-terminal signal, the duty of its field: the firmware reports it as
+  GMLAN identifier 0x114D, "Generator F-Terminal Signal" (0x40 at 25 %, 0xBF at 75 %);
+  the car read 0x5D there, 36 %.
 - **Other nodes on the bus:** of the 20 identifiers the firmware listens to, the ABS
   frame is the one whose absence it reports (U0121); it is sent by default, and `--peers
   car` adds the rest of the car as it sends standing still (not the VIN).
