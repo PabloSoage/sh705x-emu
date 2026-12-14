@@ -141,7 +141,7 @@ fun App(theme: ThemeChoice, onTheme: (ThemeChoice) -> Unit) {
                     onPowerOn = {
                         val f = flash ?: return@Load
                         scope.launch {
-                            val e = withContext(Dispatchers.Default) { Native.open(f.bytes, eeprom?.bytes) }
+                            val e = withContext(Dispatchers.Default) { Native.open(f.bytes, eeprom?.bytes, null) }
                             if (e.isEmpty()) {
                                 // The plugins set to load at power-on.
                                 val bad = withContext(Dispatchers.IO) {

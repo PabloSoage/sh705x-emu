@@ -13,8 +13,8 @@ object Native {
         System.loadLibrary("sh705x_jni")
     }
 
-    /** Powers on an ECU on [flash] and [eeprom] (null for none), paused: "" or what is wrong. */
-    external fun open(flash: ByteArray, eeprom: ByteArray?): String
+    /** Powers on an ECU on [flash] and [eeprom] (null for none), with the native library at [aot] (null for none), paused: "" or what is wrong. */
+    external fun open(flash: ByteArray, eeprom: ByteArray?, aot: String?): String
 
     /** Ends the running ECU. */
     external fun close()

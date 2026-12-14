@@ -18,6 +18,7 @@ plugins.workspace = true
 sh7059.workspace = true
 board.workspace = true
 bridge.workspace = true
+aot.workspace = true
 jni = { version = "0.22.4", default-features = false }
 
 # The workspace's lints, but `unsafe_code` denied rather than forbidden: the JNI exports

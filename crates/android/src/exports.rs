@@ -50,7 +50,8 @@ fn unit<'l>(
     env.with_env(f).resolve::<ThrowRuntimeExAndDefault>()
 }
 
-/// Powers on an ECU on `flash` and `eeprom` (null for none), replacing the one running:
+/// Powers on an ECU on `flash` and `eeprom` (null for none), with the native library at
+/// `aot` (null for none), replacing the one running:
 /// an empty string, or what is wrong with the images.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_varuna_sh705x_Native_open<'l>(
@@ -58,6 +59,7 @@ pub extern "system" fn Java_com_varuna_sh705x_Native_open<'l>(
     _class: JClass<'l>,
     flash: JByteArray<'l>,
     eeprom: JByteArray<'l>,
+    aot: JString<'l>,
 ) -> jstring {
     string(&mut env, |env| {
         let flash = env.convert_byte_array(&flash)?;
@@ -66,16 +68,23 @@ pub extern "system" fn Java_com_varuna_sh705x_Native_open<'l>(
         } else {
             Some(env.convert_byte_array(&eeprom)?)
         };
+        let aot = if aot.is_null() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(aot.try_to_string(env)?))
+        };
         let mut live = lock(&LIVE);
         // The one running ends before the next one starts.
         *live = None;
-        Ok(match Live::open(&flash, eeprom.as_deref()) {
-            Ok(l) => {
-                *live = Some(l);
-                String::new()
-            }
-            Err(e) => e,
-        })
+        Ok(
+            match Live::open(&flash, eeprom.as_deref(), aot.as_deref()) {
+                Ok(l) => {
+                    *live = Some(l);
+                    String::new()
+                }
+                Err(e) => e,
+            },
+        )
     })
 }
 

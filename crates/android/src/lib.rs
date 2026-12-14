@@ -94,10 +94,13 @@ pub struct Status {
     pub plants: u8,
     /// Why it last stopped other than by being paused, if it did.
     pub stop: Option<String>,
+    /// The firmware runs natively: `None` without a library, false while something has
+    /// to see every instruction (see [`sh7059::Machine::native`]).
+    pub native: Option<bool>,
 }
 
 /// Numbers before the columns in a [`Live::frame`].
-pub const HEADER: usize = 9;
+pub const HEADER: usize = 10;
 /// Numbers in a column: time, crank angle, then each trace's minimum and maximum.
 pub const COLUMN: usize = 2 + 2 * TRACES.len();
 
@@ -119,9 +122,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Live {
     /// Powers on an ECU on `flash` (and `eeprom`, if given), ignition on and the engine
-    /// still, paused.
-    pub fn open(flash: &[u8], eeprom: Option<&[u8]>) -> Result<Self, String> {
+    /// still, paused; with `aot`, the firmware runs from that library built for this flash
+    /// and this phone (`sh705x aot-compile --target android-arm64`).
+    pub fn open(
+        flash: &[u8],
+        eeprom: Option<&[u8]>,
+        aot: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
         let mut m = session::machine(flash, eeprom, board::DEFAULT_LAYOUT)?;
+        if let Some(lib) = aot {
+            aot::attach(&mut m, lib).map_err(|e| format!("native code: {e}"))?;
+        }
+        let native = m.native();
         let engine = Engine::ignition_on();
         engine.apply(&mut m);
         let ecu = Session::new(m, engine);
@@ -129,6 +141,7 @@ impl Live {
         let status = Arc::new(Mutex::new(Status {
             crank: f64::NAN,
             speed: 1.0,
+            native,
             ..Status::default()
         }));
         let scope = Arc::new(Mutex::new(Scope::default()));
@@ -167,7 +180,8 @@ impl Live {
     /// The status and the last `window_us` of history, as one array:
     ///
     /// - [`HEADER`] numbers: ECU time (µs), crank angle, rpm, real-time factor, running
-    ///   (1/0), speed, plants (0/1/2), the columns that follow, the pulses after them;
+    ///   (1/0), speed, plants (0/1/2), the columns that follow, the pulses after them,
+    ///   native code (-1 without a library, 0 off, 1 on);
     /// - the window in up to `columns` columns of [`COLUMN`] numbers each: the time of
     ///   the column's last sample, its crank angle, then each trace's minimum and
     ///   maximum over the column, so a move faster than a column still shows;
@@ -216,6 +230,7 @@ impl Live {
             st.plants as f64,
             n as f64,
             (pulses.len() / 3) as f64,
+            st.native.map_or(-1.0, |on| if on { 1.0 } else { 0.0 }),
         ]);
         out.extend(cols);
         out.extend(pulses);
@@ -373,6 +388,7 @@ fn run(
                     PlantMode::Turning => 2,
                 },
                 stop: stop.filter(|s| *s != Stop::Count).map(|s| format!("{s:?}")),
+                native: m.native(),
             };
             lock(&plugins).0 = ecu.plugins.status();
             published = Instant::now();
@@ -405,7 +421,7 @@ mod tests {
 
     #[test]
     fn a_bad_image_is_refused() {
-        assert!(Live::open(&[0; 16], None).is_err());
+        assert!(Live::open(&[0; 16], None, None).is_err());
     }
 
     #[test]
@@ -421,7 +437,7 @@ mod tests {
             eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
             return;
         };
-        let live = Live::open(&img, None).unwrap();
+        let live = Live::open(&img, None, None).unwrap();
         live.send(Order::Preset(true));
         live.send(Order::Plants(PlantMode::Turning));
         live.send(Order::Run(true));
@@ -431,6 +447,7 @@ mod tests {
         assert!(s.rpm > 300.0, "{s:?}");
         let f = live.frame(100_000.0, 50);
         let (cols, pulses) = (f[7] as usize, f[8] as usize);
+        assert_eq!(f[9], -1.0, "no native library");
         assert!(cols > 0 && cols <= 50, "{cols}");
         assert_eq!(f.len(), HEADER + cols * COLUMN + pulses * 3);
         // Each column's minimum is at most its maximum, and times go forward.
@@ -460,7 +477,7 @@ mod tests {
             eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
             return;
         };
-        let live = Live::open(&img, None).unwrap();
+        let live = Live::open(&img, None, None).unwrap();
         live.send(Order::Preset(true));
         live.send(Order::TraceMaps(true));
         live.send(Order::Speed(1.0));

@@ -70,7 +70,7 @@ class Frame(private val raw: DoubleArray) {
     companion object {
         /** Traces in a column, in `session::scope::TRACES` order. */
         const val TRACES = 15
-        const val HEADER = 9
+        const val HEADER = 10
         const val COLUMN = 2 + 2 * TRACES
 
         const val PLANTS_OFF = 0

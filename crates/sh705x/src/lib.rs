@@ -39,7 +39,7 @@ usage: sh705x info  --flash <flash.bin> [--eeprom <eeprom.bin>]
        sh705x bench --flash <flash.bin> [--eeprom <eeprom.bin>] [--rpm <rpm>]
                     [--seconds <s>] [--adc <channel:code>]...
        sh705x aot-compile --flash <flash.bin> --out <library> [--warmup <instructions>]
-                    [the ECU options of obd]
+                    [--target host|android-arm64|android-x86_64] [the ECU options of obd]
        sh705x aot-verify --flash <flash.bin> --aot <library> [--max <instructions>]
                     [--chunk <instructions>] [the ECU options of obd]
        sh705x maps  --flash <flash.bin> [--compare <other.bin>] [--eeprom <eeprom.bin>]
@@ -96,7 +96,9 @@ commands:
           PATH, in LLVM's default folder on Windows, or SH705X_CLANG) into a library
           for this machine. --aot <library> then runs the firmware natively, with the
           interpreter's results cycle for cycle; a library only loads with the flash
-          it was compiled from
+          it was compiled from. --target android-arm64 (a phone) or android-x86_64
+          builds it instead with the NDK's clang (ANDROID_NDK_HOME, or the newest NDK
+          in the Android SDK) for the Android app, which loads it on its load screen
   aot-verify  run the ECU from reset with and without --aot side by side for --max
           instructions (100 M), comparing registers and RAM every --chunk (1000)
   maps   boot the ECU at each engine speed and pedal position of a grid (--rpm-list,
@@ -172,7 +174,7 @@ pub enum Command {
     /// Measure the real-time factor over this many seconds of ECU time.
     Bench(EcuOptions, u32),
     /// Build the native library: the ECU to warm up with, instructions, output path.
-    AotCompile(EcuOptions, u64, PathBuf),
+    AotCompile(EcuOptions, u64, PathBuf, aot::Target),
     /// Run the ECU with and without its native library and compare: instructions, and
     /// how many between comparisons.
     AotVerify(EcuOptions, u64, u64),
@@ -467,8 +469,12 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Ok(Command::Bench(o, seconds))
         }
         "aot-compile" => {
-            let (mut warmup, mut out) = (100_000_000u64, None);
+            let (mut warmup, mut out, mut target) = (100_000_000u64, None, aot::Target::Host);
             let (o, args) = parse_ecu("aot-compile", rest, &mut |opt, value| match opt {
+                "--target" => {
+                    target = aot::Target::parse(value.ok_or("--target needs a value")?)?;
+                    Ok(true)
+                }
                 "--warmup" => {
                     let v = value.ok_or("--warmup needs a value")?;
                     warmup = v.parse().map_err(|_| format!("bad --warmup '{v}'"))?;
@@ -489,7 +495,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     aot::LIBRARY_EXTENSION
                 )
             })?;
-            Ok(Command::AotCompile(o, warmup, out))
+            Ok(Command::AotCompile(o, warmup, out, target))
         }
         "aot-verify" => {
             let (mut count, mut chunk) = (100_000_000u64, 1000u64);
@@ -893,7 +899,7 @@ pub fn run(cmd: &Command) -> Result<String, String> {
         Command::Serve(o, port, flat_out) => serve(o, *port, *flat_out),
         Command::Sm3(o, bind, port) => sm3(o, bind, *port),
         Command::Bench(o, seconds) => bench(o, *seconds),
-        Command::AotCompile(o, warmup, out) => aot_compile(o, *warmup, out),
+        Command::AotCompile(o, warmup, out, target) => aot_compile(o, *warmup, out, *target),
         Command::AotVerify(o, count, chunk) => aot_verify(o, *count, *chunk),
         Command::Maps(o) => maps::maps(o),
         Command::Catalog(o) => catalog::catalog(o),
@@ -1219,11 +1225,16 @@ fn power_on(o: &EcuOptions) -> Result<Machine, String> {
 
 /// `aot-compile`: runs the ECU as `o` describes for `warmup` instructions, then builds
 /// the native library.
-fn aot_compile(o: &EcuOptions, warmup: u64, out: &std::path::Path) -> Result<String, String> {
+fn aot_compile(
+    o: &EcuOptions,
+    warmup: u64,
+    out: &std::path::Path,
+    target: aot::Target,
+) -> Result<String, String> {
     let mut plain = o.clone();
     plain.aot = None;
     let mut m = power_on(&plain)?;
-    let report = aot::compile(&mut m, warmup, out)?;
+    let report = aot::compile_for(&mut m, warmup, out, target)?;
     Ok(format!("{report}\n"))
 }
 

@@ -29,22 +29,32 @@ use std::path::Path;
 use sh7059::{AotEngine, Machine, Sh7059};
 
 pub use abi::{ABI_VERSION, rom_hash};
-pub use build_so::clang;
+pub use build_so::{Target, clang, ndk_clang};
 pub use runtime::{AotRuntime, Stats};
 
 /// The file extension of a shared library here: `dll`, `so` or `dylib`.
 pub const LIBRARY_EXTENSION: &str = std::env::consts::DLL_EXTENSION;
 
 /// Runs `m` for `warmup` instructions to see what the firmware executes and where it
-/// jumps, then finds the rest of the code and builds the library at `out`. Returns a
-/// one-line report.
+/// jumps, then finds the rest of the code and builds the library at `out` for this
+/// machine. Returns a one-line report.
 pub fn compile(m: &mut Machine, warmup: u64, out: &Path) -> Result<String, String> {
+    compile_for(m, warmup, out, Target::Host)
+}
+
+/// [`compile`], for `target`: an Android phone's library is built here with the NDK.
+pub fn compile_for(
+    m: &mut Machine,
+    warmup: u64,
+    out: &Path,
+    target: Target,
+) -> Result<String, String> {
     m.enable_coverage();
     m.run(warmup);
     let covered = m.covered();
     let entered = m.entered();
     let d = discover::discover_firmware(m.chip.rom(), m.cpu.vbr, &covered, &entered);
-    build_so::build_shared_library(&d, out)
+    build_so::build_shared_library(&d, out, target)
 }
 
 /// Opens a library built by [`compile`] for the flash in `chip`.
