@@ -950,11 +950,15 @@ mod tests {
         engine.apply(&mut m);
         let mut s = crate::Session::new(m, engine);
         s.trace_maps(true);
-        s.run(8_000_000);
-        // The boost target (resultados fase 7): read, but not on every lookup.
+        // The boost target (resultados fase 7): read, but not on every lookup. The boot
+        // waits on the watchdog timer's overflows, so it is read after some 8 to 16 million
+        // instructions [MED].
         let want = 0x0009_DADC;
         let t = s.maps.clone().unwrap();
-        assert!(t.lock().unwrap().seen.contains_key(&want));
+        while !t.lock().unwrap().seen.contains_key(&want) {
+            assert!(s.m.cpu.instructions < 40_000_000, "never read");
+            s.run(1_000_000);
+        }
         s.break_on_map(Some(want));
         let stop = s.run(80_000_000);
         assert_eq!(stop, sh7059::Stop::Breakpoint);

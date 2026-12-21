@@ -63,7 +63,7 @@ usage: sh705x info  --flash <flash.bin> [--eeprom <eeprom.bin>]
 commands:
   info    load the images, check them and show the reset vectors and reset state
   disasm  disassemble the flash from an address (hex), with PC-relative literals
-  obd     boot the ECU (40 M instructions by default) and send it ELM327 commands;
+  obd     boot the ECU (80 M instructions by default) and send it ELM327 commands;
           --rpm turns a 60-4 crank wheel (TI0A) and a cam (TI0B) at that speed;
           the analog sensors start as a warm engine with the ignition on (--sensors
           on), idling with --rpm (idle), or all at code 0 (off); --sensor sets one in
@@ -238,6 +238,11 @@ pub struct EcuOptions {
 /// is not a voltage [SUP].
 pub const IGNITION_ON: u16 = 600;
 
+/// Instructions run before talking to the ECU: booted. Since the watchdog timer counts,
+/// the boot waits on its overflows; on the Astra's flash with its EEPROM the rail
+/// pressure (PID 0x23) answers from 60 M on, not at 40 M [MED]; this leaves a margin.
+pub const DEFAULT_BOOT: u64 = 80_000_000;
+
 /// Parses `--tio3a hz:duty`: a frequency above 0 and a duty from 0 to 100 percent.
 fn parse_pwm(value: &str) -> Result<(u32, u32), String> {
     let bad = || format!("--tio3a wants hz:duty (whole numbers, duty 0-100 %), got '{value}'");
@@ -289,7 +294,7 @@ fn parse_ecu(
         eeprom: None,
         layout: board::DEFAULT_LAYOUT,
         adc: vec![(14, IGNITION_ON)],
-        boot: 40_000_000,
+        boot: DEFAULT_BOOT,
         rpm: None,
         sensors: None,
         sensor: Vec::new(),
@@ -548,7 +553,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             if let Some(a) = args.first() {
                 return Err(format!("maps takes no argument '{a}'"));
             }
-            if o.boot == 40_000_000 {
+            if o.boot == DEFAULT_BOOT {
                 // A second and a half: long enough for the setpoints to settle.
                 o.boot = 120_000_000;
             }
@@ -624,7 +629,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 return Err(format!("replay takes no argument '{a}'"));
             }
             let cells = cells.ok_or("replay needs --cells <cells.csv>")?;
-            if o.boot == 40_000_000 {
+            if o.boot == DEFAULT_BOOT {
                 o.boot = 120_000_000;
             }
             Ok(Command::Replay(ReplayOptions {
