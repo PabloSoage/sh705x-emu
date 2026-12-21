@@ -4,6 +4,7 @@
 //! flat array per frame ([`Live::frame`]). [`exports`] is the JNI bridge to
 //! `com.varuna.sh705x.Native`.
 
+mod debug;
 mod exports;
 mod faults;
 mod maps;
@@ -64,6 +65,18 @@ pub enum Order {
     LoadPlugin(Vec<u8>, String),
     /// Unload the plugin at this index.
     UnloadPlugin(usize),
+    /// Paused, execute this many instructions (breakpoints still stop it).
+    Step(u64),
+    /// Replace the PC breakpoints.
+    Breakpoints(Vec<u32>),
+    /// Show memory from this address.
+    Memory(u32),
+    /// Show the code from this address, or follow the PC.
+    CodeAt(Option<u32>),
+    /// Send an ELM327 command line over the emulated CAN bus, in virtual time.
+    Elm(String),
+    /// The debug tab is open (log the bus, publish the view) or closed.
+    Debug(bool),
     /// End the thread.
     Quit,
 }
@@ -74,6 +87,8 @@ type MapSlot = Arc<Mutex<Option<Arc<Mutex<MapTrace>>>>>;
 type OscSlot = Arc<Mutex<Option<Arc<Mutex<session::osc::Osc>>>>>;
 /// The plugins loaded, and what the last load did, as the thread publishes them.
 type PluginSlot = Arc<Mutex<(Vec<::plugins::Status>, Option<String>)>>;
+/// The debug tab's view, while it is open, as the thread publishes it.
+type DebugSlot = Arc<Mutex<Option<debug::DebugView>>>;
 
 /// What the thread published last.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -112,6 +127,7 @@ pub struct Live {
     maps: MapSlot,
     osc: OscSlot,
     plugins: PluginSlot,
+    debug: DebugSlot,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -152,9 +168,11 @@ impl Live {
         let o2 = osc.clone();
         let plugins: PluginSlot = Arc::default();
         let p2 = plugins.clone();
+        let debug: DebugSlot = Arc::default();
+        let d2 = debug.clone();
         let thread = std::thread::Builder::new()
             .name("ecu".into())
-            .spawn(move || run(ecu, rx, s2, sc2, m2, o2, p2))
+            .spawn(move || run(ecu, rx, s2, sc2, m2, o2, p2, d2))
             .map_err(|e| e.to_string())?;
         Ok(Self {
             orders,
@@ -163,8 +181,18 @@ impl Live {
             maps,
             osc,
             plugins,
+            debug,
             thread: Some(thread),
         })
+    }
+
+    /// The debug tab's view as text ([`debug::DebugView::text`]), or an empty string
+    /// before the thread has published one.
+    pub fn debug_text(&self) -> String {
+        lock(&self.debug)
+            .as_ref()
+            .map(debug::DebugView::text)
+            .unwrap_or_default()
     }
 
     /// Sends an order; it is lost only if the thread has ended.
@@ -258,6 +286,7 @@ pub fn traces() -> String {
 
 /// Runs the machine until told to quit, as the desktop window does (`gui` emu), always
 /// paced to the wall clock.
+#[allow(clippy::too_many_arguments)] // one slot per thing the thread publishes
 fn run(
     mut ecu: Session,
     orders: Receiver<Order>,
@@ -266,7 +295,9 @@ fn run(
     maps: MapSlot,
     osc: OscSlot,
     plugins: PluginSlot,
+    debug_view: DebugSlot,
 ) {
+    let mut dbg = debug::Debugger::default();
     let mut running = false;
     let mut speed = 1.0f64;
     let mut stop: Option<Stop> = None;
@@ -345,6 +376,26 @@ fn run(
                     lock(&plugins).1 = Some(note);
                 }
                 Order::UnloadPlugin(i) => ecu.plugins.unload(i),
+                Order::Step(n) => {
+                    running = false;
+                    stop = Some(ecu.step(n));
+                }
+                Order::Breakpoints(b) => {
+                    dbg.breakpoints = b.clone();
+                    ecu.set_breakpoints(b);
+                }
+                Order::Memory(a) => dbg.mem_addr = a & !0xF,
+                Order::CodeAt(a) => dbg.code_at = a.map(|a| a & !1),
+                Order::Elm(line) => {
+                    dbg.console.line(&mut ecu, &mut dbg.can, &line);
+                    (pace_cycle, pace_wall) = (ecu.m.cpu.cycles, Instant::now());
+                }
+                Order::Debug(on) => {
+                    dbg.on = on;
+                    if !on {
+                        *lock(&debug_view) = None;
+                    }
+                }
                 Order::Quit => return,
             }
             next = orders.try_recv().ok();
@@ -364,9 +415,13 @@ fn run(
                 }
             }
         }
-        // Nobody reads the bus here: what the ECU and the other nodes sent is dropped.
-        ecu.m.chip.hcan.ch[0].outbox.clear();
-        ecu.m.chip.heard.clear();
+        if dbg.on {
+            dbg.can.collect(&mut ecu.m);
+        } else {
+            // Nobody reads the bus: what the ECU and the other nodes sent is dropped.
+            ecu.m.chip.hcan.ch[0].outbox.clear();
+            ecu.m.chip.heard.clear();
+        }
         if rt_wall.elapsed() >= Duration::from_secs(1) {
             let w = rt_wall.elapsed().as_secs_f64();
             rt_factor = (ecu.m.cpu.cycles - rt_cycle) as f64 / (CYCLES_PER_US as f64 * 1e6) / w;
@@ -391,6 +446,9 @@ fn run(
                 native: m.native(),
             };
             lock(&plugins).0 = ecu.plugins.status();
+            if dbg.on {
+                *lock(&debug_view) = Some(dbg.view(&ecu));
+            }
             published = Instant::now();
         }
     }
@@ -434,6 +492,58 @@ mod tests {
         std::fs::write(&lib, b"not a library").unwrap();
         let e = Live::open(&img, None, Some(&lib)).err().expect("refused");
         assert!(e.starts_with("native code: "), "{e}");
+    }
+
+    /// The debug view as published, once `what` holds of its text.
+    fn wait_debug(live: &Live, what: impl Fn(&str) -> bool) -> String {
+        let t = Instant::now();
+        loop {
+            let s = live.debug_text();
+            if what(&s) {
+                return s;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "timed out: {s}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn the_debug_tab_steps_stops_and_shows_the_machine() {
+        // A loop at the reset vector: ADD #1,R1; BRA loop; NOP.
+        let mut img = vec![0u8; sh7059::ROM_SIZE];
+        img[0..4].copy_from_slice(&0x0000_1000u32.to_be_bytes());
+        img[4..8].copy_from_slice(&0xFFFF_BFF0u32.to_be_bytes());
+        for (i, c) in [0x7101u16, 0xAFFD, 0x0009].iter().enumerate() {
+            img[0x1000 + 2 * i..0x1002 + 2 * i].copy_from_slice(&c.to_be_bytes());
+        }
+        let live = Live::open(&img, None, None).unwrap();
+        live.send(Order::Debug(true));
+        live.send(Order::Step(30));
+        let t = wait_debug(&live, |t| t.contains("\t30\t"));
+        let s: Vec<&str> = t.split(debug::SECTION).collect();
+        assert_eq!(s.len(), 7);
+        assert!(s[1].contains("R1  0000000A"), "{}", s[1]);
+        assert!(s[2].contains("00001000\t7101\tADD"), "{}", s[2]);
+        // A breakpoint on the loop's first instruction stops a run.
+        live.send(Order::Step(1));
+        live.send(Order::Breakpoints(vec![0x1000]));
+        live.send(Order::Run(true));
+        wait_for(&live, |s| s.stop.as_deref() == Some("Breakpoint"));
+        let t = wait_debug(&live, |t| t.starts_with("00001000\t"));
+        let head = t.split(debug::SECTION).next().unwrap();
+        assert!(head.ends_with("\t00001000"), "breakpoints listed: {head}");
+        // The memory window, from the reset vector.
+        live.send(Order::Memory(0));
+        let t = wait_debug(&live, |t| t.contains("00000000  00 00 10 00"));
+        assert!(
+            t.split(debug::SECTION)
+                .nth(3)
+                .unwrap()
+                .starts_with("00000000")
+        );
+        // Closed, nothing is published.
+        live.send(Order::Debug(false));
+        wait_debug(&live, str::is_empty);
     }
 
     #[test]

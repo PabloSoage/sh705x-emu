@@ -166,4 +166,25 @@ object Native {
 
     /** Installs [file] from source [index] into [dir]: what happened. Network: not on the main thread. */
     external fun sourceInstall(dir: String, index: Int, file: String): String
+
+    /** Paused, executes [count] instructions (breakpoints still stop it). */
+    external fun step(count: Int)
+
+    /** Replaces the PC breakpoints with the hex addresses in [text]: empty, or what is wrong. */
+    external fun breakpoints(text: String): String
+
+    /** Shows memory from the hex address in [text]: empty, or what is wrong. */
+    external fun memoryAt(text: String): String
+
+    /** Shows the code from the hex address in [text], or follows the PC if empty: empty, or what is wrong. */
+    external fun codeAt(text: String): String
+
+    /** Sends an ELM327 command line over the emulated bus; the answer shows in the console. */
+    external fun elm(line: String)
+
+    /** The debug tab is open (the bus logged, the view published) or closed. */
+    external fun debug(on: Boolean)
+
+    /** The debug view, read by [DebugData]; empty before one is published. */
+    external fun debugView(): String
 }

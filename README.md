@@ -542,6 +542,17 @@ phone's storage.
 | <img src="docs/img/app-maps.png" width="300" alt="The app's maps tab: a map read at engine speed and coolant temperature, as a heat map"> | <img src="docs/img/app-maps-surface.png" width="300" alt="The same map as a surface"> |
 | Read at engine speed (the firmware's own routine) and coolant temperature (found by moving the sensor), the firmware at 750 rpm and 77 °C. | The same map as a surface, turned with a finger. |
 
+The window's debugger is there too, under "Debug": the code around the PC (or any
+address) with the literal each PC-relative load reads, a breakpoint set or cleared with a
+tap, stepping one, a hundred or ten thousand instructions, the registers, a memory window,
+the CAN frames on the bus (logged while the tab is open), the interrupts taken and an
+ELM327 console. It reads the same `session::debug` as the window and the MCP server.
+
+| Debug |
+|---|
+| <img src="docs/img/app-debug.png" width="300" alt="The app's debug tab: stopped at a breakpoint on the sensor range check at 0x2FE68"> |
+| Stopped on a breakpoint at 0x2FE68, the routine that checks each sensor's range and reports its pair of fault codes (Android emulator, x86_64). |
+
 Building it needs the Android SDK with NDK 29.0.14206865, JDK 21 (Gradle provisions
 Corretto 21 for Kotlin), [cargo-ndk](https://github.com/bbqsrc/cargo-ndk) and the two Rust
 targets; Gradle runs `cargo ndk` before it packs the native libraries:

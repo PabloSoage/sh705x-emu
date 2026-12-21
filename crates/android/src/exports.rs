@@ -777,3 +777,127 @@ pub extern "system" fn Java_com_varuna_sh705x_Native_sourceInstall<'l>(
         Ok(crate::plugins::install(&dir, index.max(0) as usize, &file))
     })
 }
+
+/// Paused, executes `count` instructions (breakpoints still stop it).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_step<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    count: jint,
+) {
+    unit(&mut env, |_| {
+        send(Order::Step(count.max(1) as u64));
+        Ok(())
+    })
+}
+
+/// Replaces the PC breakpoints with the hex addresses in `text`: an empty string, or
+/// what is wrong with them.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_breakpoints<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    text: JString<'l>,
+) -> jstring {
+    string(&mut env, |env| {
+        let t = text.try_to_string(env)?;
+        Ok(match crate::debug::parse_addresses(&t) {
+            Ok(mut b) => {
+                b.iter_mut().for_each(|a| *a &= !1);
+                b.sort_unstable();
+                b.dedup();
+                send(Order::Breakpoints(b));
+                String::new()
+            }
+            Err(e) => e,
+        })
+    })
+}
+
+/// Shows memory from the hex address in `text`: an empty string, or what is wrong with it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_memoryAt<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    text: JString<'l>,
+) -> jstring {
+    string(&mut env, |env| {
+        let t = text.try_to_string(env)?;
+        Ok(match crate::debug::parse_addresses(&t).as_deref() {
+            Ok([a]) => {
+                send(Order::Memory(*a));
+                String::new()
+            }
+            Ok(_) => "one address".into(),
+            Err(e) => e.clone(),
+        })
+    })
+}
+
+/// Shows the code from the hex address in `text`, or follows the PC if it is empty: an
+/// empty string, or what is wrong with it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_codeAt<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    text: JString<'l>,
+) -> jstring {
+    string(&mut env, |env| {
+        let t = text.try_to_string(env)?;
+        Ok(match crate::debug::parse_addresses(&t).as_deref() {
+            Ok([]) => {
+                send(Order::CodeAt(None));
+                String::new()
+            }
+            Ok([a]) => {
+                send(Order::CodeAt(Some(*a)));
+                String::new()
+            }
+            Ok(_) => "one address".into(),
+            Err(e) => e.clone(),
+        })
+    })
+}
+
+/// Sends an ELM327 command line over the emulated bus; the answer shows in the console.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_elm<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    line: JString<'l>,
+) {
+    unit(&mut env, |env| {
+        let l = line.try_to_string(env)?;
+        if !l.trim().is_empty() {
+            send(Order::Elm(l.trim().to_string()));
+        }
+        Ok(())
+    })
+}
+
+/// The debug tab is open (the bus logged, the view published) or closed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_debug<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    on: jboolean,
+) {
+    unit(&mut env, |_| {
+        send(Order::Debug(on));
+        Ok(())
+    })
+}
+
+/// [`Live::debug_text`].
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_debugView<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+) -> jstring {
+    string(&mut env, |_| {
+        Ok(lock(&LIVE)
+            .as_ref()
+            .map(Live::debug_text)
+            .unwrap_or_default())
+    })
+}

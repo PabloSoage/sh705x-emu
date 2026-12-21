@@ -356,6 +356,7 @@ private fun Engine(frame: Frame, window: Int, onWindow: (Int) -> Unit, onOff: ()
         FilterChip(selected = tab == 2, onClick = { tab = 2 }, label = { Text(stringResource(R.string.tab_faults)) })
         FilterChip(selected = tab == 3, onClick = { tab = 3 }, label = { Text(stringResource(R.string.tab_scope)) })
         FilterChip(selected = tab == 4, onClick = { tab = 4 }, label = { Text(stringResource(R.string.tab_plugins)) })
+        FilterChip(selected = tab == 5, onClick = { tab = 5 }, label = { Text(stringResource(R.string.tab_debug)) })
     }
     // The maps and the codes' tests are traced together, while either tab is open.
     val tracing = tab == 1 || tab == 2
@@ -368,6 +369,11 @@ private fun Engine(frame: Frame, window: Int, onWindow: (Int) -> Unit, onOff: ()
     DisposableEffect(scoping) {
         if (scoping) Native.scopePins(true)
         onDispose { if (scoping) Native.scopePins(false) }
+    }
+    if (tab == 5) {
+        DebugScreen()
+        Spacer(Modifier.height(24.dp))
+        return
     }
     if (tab == 4) {
         PluginsScreen()
