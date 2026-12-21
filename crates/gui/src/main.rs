@@ -22,11 +22,13 @@
 mod app;
 mod emu;
 mod faultview;
+mod flashview;
 mod load;
 mod mapview;
 mod oscview;
 mod pluginview;
 mod start;
+mod varview;
 mod view;
 
 use std::sync::mpsc::{self, Sender};

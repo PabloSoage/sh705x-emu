@@ -127,6 +127,8 @@ pub struct Machine {
     pub chip: Sh7059,
     /// Interrupts taken, per vector.
     pub interrupts: Box<[u64; 256]>,
+    /// The priority level each vector was last taken at (0 if never).
+    pub interrupt_levels: Box<[u8; 256]>,
     /// PC breakpoints, checked by [`Machine::run_until`] only.
     pub breakpoints: Vec<u32>,
     /// Set when [`Machine::run_until`] stopped at a breakpoint after taking an
@@ -203,6 +205,7 @@ impl Machine {
             cpu,
             chip,
             interrupts: Box::new([0; 256]),
+            interrupt_levels: Box::new([0; 256]),
             breakpoints: Vec::new(),
             resume: None,
             probes: None,
@@ -279,6 +282,7 @@ impl Machine {
         if level != 0 && self.cpu.accepts_interrupt(level) {
             self.cpu.interrupt(&mut self.chip, level, vector);
             self.interrupts[vector as usize] += 1;
+            self.interrupt_levels[vector as usize] = level as u8;
         }
         level
     }

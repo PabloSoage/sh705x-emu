@@ -162,7 +162,7 @@ second, which makes it a reference oracle rather than an emulator.
 | `crates/sh705x` | Command-line front end |
 | `crates/session` | The ECU as an interactive front end drives it: wired into its car, the plants around it, run a slice, a tooth or an edge at a time, the history the engine view draws, and the maps it reads (traced, decoded, their call sites read, their inputs named) |
 | `crates/mcp` | `sh705x-mcp`: an MCP server on stdio, so agents power on, run, step, inspect and diagnose the emulated ECU with tools |
-| `crates/gui` | `sh705x-gui`: a load screen for the images, then registers, code with breakpoints, memory, CAN, interrupts, the engine (speed, sensors in physical units, and the plants) and an ELM327 console, live (egui) |
+| `crates/gui` | `sh705x-gui`: a load screen for the images, then registers, code with breakpoints, memory, CAN, interrupts by priority with their rates, A2L variables watched and plotted, the flash map, the engine (speed, sensors in physical units, and the plants) and an ELM327 console, live (egui) |
 | `crates/plugins` | Plugins: WebAssembly modules in a sandbox, on the ECU's bus and in its memory; installed from a file or from a source with its own token |
 | `plugins/` | Writing plugins: the Rust SDK (`sh705x-plugin`), an example, and the guide |
 | `crates/android` | The Android app's native side: the ECU on its own thread behind a JNI bridge (`libsh705x_jni.so`) |
@@ -426,6 +426,40 @@ has not been tried.
 P0101's test reads two maps, each a link to the map; it has failed 115 times and none
 counted, because its condition 1 (1500 to 4000 rpm among others) is not met at idle.*
 
+### Variables, interrupts and the flash map
+
+With an A2L imported, the **Variables** tab finds its `MEASUREMENT`s by name or description
+and watches them: each read with its data type and converted as its `COMPU_METHOD` says
+(`LINEAR`, `RAT_FUNC`, tables), live, and kept for 40 s of ECU time. A variable with no
+name can be watched by address and type. The **Plot** tab draws the watched ones over the
+last 1 to 40 s of ECU time, each on its own scale.
+
+| Variables | Plot |
+|---|---|
+| ![The Variables tab: three A2L variables watched, and a search](docs/img/gui-variables.png) | ![The Plot tab: the same three over 5 s of ECU time](docs/img/gui-plot.png) |
+| Engine speed, torque and rail pressure asked, by the names of the screenshots test's made-up A2L, and what "rail" finds in it. | The same, at idle on the firmware's own torque: speed between 741 and 752 rpm. |
+
+The **Interrupts** tab lists every vector taken, highest priority first: the level it was
+taken at (from the IPR registers), its source (CMI10B, ICI0A, OSI8A…), how many since
+power-on and how many in the last second of ECU time. At idle, the crank's tooth interrupt
+ICI0A comes 150 times a second at level 11 and the angle clock's CMI10B 156 times at 13.
+
+![The Interrupts tab at idle](docs/img/gui-interrupts.png)
+
+The **Flash map** window draws the whole flash, a pixel for every 16 bytes: the code the
+firmware runs from the moment it opens (red), the maps found by their descriptors, green
+where the imported A2L describes their data and yellow where it does not, the A2L's other
+calibration data (blue), other data, and erased flash. Hovering names the address and the
+A2L object there; a click shows the code there. `sh705x flashmap` writes the same picture
+as a PNG and counts each kind: on the Astra's flash after 100 M instructions at 800 rpm,
+14.4 % of it is code that ran, and its full A2L describes the cells of 925 of the 946
+maps found [MED].
+
+![The flash map: code run, the maps described by the A2L, erased flash](docs/img/gui-flashmap.png)
+
+*The made-up A2L describes the cells of every map but none of their axes: the yellow
+within the green.*
+
 ### For agents: an MCP server
 
 `sh705x-mcp` (`crates/mcp`) serves the emulated ECU over the
@@ -441,7 +475,8 @@ other nodes on the bus and periodic frames like `--can`), `run` it in ECU time o
 it, set `breakpoints` and `watch` points and read their hits, see the `registers`,
 `disassemble`, `read_memory` and `write_memory`, move the engine and its `sensors`
 (`set_engine`, `set_plants`), talk to the ECU as an ELM327 would (`elm`), `read_dtcs`, look
-at the `can_log` and the `interrupts`, and `trace_maps` to list the `maps` the firmware
+at the `can_log` and the `interrupts` (with their priority and rate), read RAM `variables`
+by the names of an A2L given to `open`, and `trace_maps` to list the `maps` the firmware
 reads. Nothing runs between calls, so the same calls give the same answers. On the Astra's
 flash and EEPROM, five seconds of idle on the firmware's torque take 1.2 s; `010C` answers
 `41 0C 0B B8` (750 rpm) and the maps trace sees 590 maps in 100 ms [MED].
@@ -504,6 +539,31 @@ sh705x bench --flash <flash.bin> --eeprom <eeprom.bin> --rpm 800
 
 `--sensors off` leaves every analog input at code 0 and `--peers none` takes the ABS
 off the bus.
+
+Variables by name, input pulses, and calibrations compared object by object, with an A2L:
+
+```sh
+# Boot and print RAM variables by their A2L names (a name, or text in names) every 10 M
+# instructions, and at the end:
+sh705x boot --flash <flash.bin> --eeprom <eeprom.bin> --a2l <file.a2l> --show <name> --sample 10_000_000
+
+# A train of pulses that repeats on an input pin, µs high : µs low, step after step (a PWM
+# sensor). On TIO3A the firmware times the alternator's field duty: 2000:8000 gives
+# 41 A0 00 00 at FFFEB914, 20.0 % as a float.
+sh705x obd --flash <flash.bin> --pulse-train TIO3A@2000:8000 @peek=FFFEB914 @peek=FFFEB915 @peek=FFFEB916 @peek=FFFEB917
+
+# Two images compared object by object as the A2L describes them: which values, curves
+# and maps differ, in how many cells, by how much; --show prints them in full with their
+# axes (a>b where they differ); --a2l-b when the second is another release.
+sh705x caldiff --a2l <file.a2l> <a.bin> <b.bin> [--show <object>]
+
+# What the A2L names, and the flash as a picture with its coverage:
+sh705x a2l --a2l <file.a2l> --show coolant
+sh705x flashmap --flash <flash.bin> --a2l <file.a2l> --rpm 800 --boot 100000000 --out map.png
+```
+
+On the Astra's original flash against the DPF/EGR file of December 2024, with its full
+A2L, `caldiff` finds 43 of 4677 objects changed [MED].
 
 ### On Android
 

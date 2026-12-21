@@ -4,16 +4,19 @@
 //! the history the engine view draws ([`scope`]). The desktop window (`gui`) and the
 //! Android app (`android`) both drive it; the command line has its own rig.
 
+pub mod a2l;
 pub mod debug;
 mod discover;
 pub mod drive;
 pub mod dtcs;
+pub mod flashmap;
 pub mod j1979;
 pub mod maps;
 pub mod names;
 pub mod osc;
 pub mod scope;
 pub mod sites;
+pub mod watch;
 
 use bridge::link::CYCLES_PER_US;
 use engine::crank::Crank;

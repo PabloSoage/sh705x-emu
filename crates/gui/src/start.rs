@@ -113,7 +113,7 @@ impl Start {
         if let Some(l) = labels {
             let t = String::from_utf8_lossy(&l);
             if session::names::is_a2l(&t) {
-                app.send(Cmd::ImportA2l(session::names::read_a2l(&t)));
+                app.import_a2l(session::names::read_a2l(&t));
             } else {
                 app.send(Cmd::LabelMaps(session::names::read_labels(&t)));
             }

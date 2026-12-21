@@ -2,6 +2,7 @@
 //! command can be tested without spawning a process.
 
 mod actuators;
+mod cal;
 mod catalog;
 mod maps;
 mod plant;
@@ -11,6 +12,7 @@ pub(crate) use engine::plants::f32_at;
 mod touched;
 
 pub use actuators::ActuatorsOptions;
+pub use cal::{A2lOptions, BootOptions, CaldiffOptions, FlashmapOptions};
 pub use catalog::CatalogOptions;
 pub use maps::{MapsOptions, ReplayOptions};
 pub use plant::PlantOptions;
@@ -29,9 +31,16 @@ usage: sh705x info  --flash <flash.bin> [--eeprom <eeprom.bin>]
        sh705x obd   --flash <flash.bin> [--eeprom <eeprom.bin>] [--boot <instructions>]
                     [--adc <channel:code>]... [--rpm <rpm>] [--sensors on|idle|off]
                     [--sensor <key=value>]... [--maf-hz <hz>] [--tio3a <hz>:<duty %>]
-                    [--peers abs|car|none]
+                    [--peers abs|car|none] [--pulse-train <pin>@<high µs>:<low µs>,...]...
                     [--status <sci.chip=byte>]...
                     <ELM327 command>...
+       sh705x boot  --flash <flash.bin> [the ECU options of obd]
+                    [--a2l <file.a2l> --show <name>... [--sample <instructions>]]
+       sh705x caldiff --a2l <file.a2l> <a.bin> <b.bin> [--a2l-b <other.a2l>]
+                    [--show <object>]...
+       sh705x a2l   --a2l <file.a2l> [--show <text>]...
+       sh705x flashmap --flash <flash.bin> --out <map.png> [--a2l <file.a2l>]
+                    [--width <pixels>] [--per <bytes>] [the ECU options of obd]
        sh705x serve --flash <flash.bin> [--eeprom <eeprom.bin>] [--port <port>]
                     [--adc <channel:code>]... [--flat-out]
        sh705x sm3   --flash <flash.bin> [--eeprom <eeprom.bin>] [--bind <address>]
@@ -77,10 +86,29 @@ commands:
           car's other nodes as they send standing still; --status 4.1=FF has a status
           chip report a byte (SCI3 chips 0 and 1 on PJ1 and PJ0, SCI4 on PD5 and PD6;
           on SCI4 a set bit is an output stage's fault: 4.1=FF gives P2103);
+          --pulse-train TIO4A@500:1500,800:1200 repeats those pulses (µs high, µs
+          low, step after step) on an input pin (TI0A-D, TI10, TIO3A-TIO5D), as a PWM
+          sensor gives them; more than one pin, more than one --pulse-train;
           --aot <library> runs the firmware natively (see aot-compile), here and in
           every command that boots the ECU
           ('0100', 'ATSH7E0', '1A90'...) over the emulated CAN bus, in virtual time;
           prints each answer as an ELM327 would
+  boot    boot the ECU as obd does (--boot instructions, 80 M by default) and show
+          variables by the names of an ASAP2 file: --show takes a name, or text in
+          names (up to 40 each); --sample prints a line of them every that many
+          instructions, as they change; the values at the end in any case
+  caldiff compare two flash images object by object, as an ASAP2 file describes them
+          (values, curves, maps, blocks, with their axes): which differ, in how many
+          cells, by how much; --show prints those objects in full (a>b where they
+          differ); --a2l-b describes the second image when it is another release
+          (objects matched by name)
+  a2l     what an ASAP2 file holds, and with --show the measurements and objects whose
+          name or description contains the text
+  flashmap  draw the flash, a pixel for every --per bytes (16), --width pixels a row
+          (512): the code the firmware executes in --boot instructions (80 M; 0 marks
+          none), the calibration data the A2L describes, the maps found by their
+          descriptors (green where the A2L describes them, yellow where it does not),
+          other data and erased flash; prints how many bytes of each
   serve   run the ECU in real time and serve an ELM327 on TCP (port 35000 by
           default) for diagnostic apps; --flat-out runs as fast as it can instead
           of following the wall clock
@@ -190,6 +218,14 @@ pub enum Command {
     Actuators(ActuatorsOptions),
     /// Run the engine on the firmware's torque demand and trace it.
     Plant(PlantOptions),
+    /// Boot the ECU and show variables by name.
+    Boot(BootOptions),
+    /// Compare two images object by object.
+    Caldiff(CaldiffOptions),
+    /// Search an ASAP2 file.
+    A2l(A2lOptions),
+    /// Draw the flash.
+    Flashmap(FlashmapOptions),
     /// Disassemble the flash.
     Disasm {
         /// Path to the flash image.
@@ -231,6 +267,8 @@ pub struct EcuOptions {
     pub peers: String,
     /// A native library from `aot-compile` to run the firmware with.
     pub aot: Option<PathBuf>,
+    /// Pulse trains on input pins, as given (`pin@high:low,...`, µs).
+    pub pulse_trains: Vec<String>,
 }
 
 /// AN14 code that wakes the ECU: the firmware reads its ignition input there and stays
@@ -253,6 +291,28 @@ fn parse_pwm(value: &str) -> Result<(u32, u32), String> {
         return Err(bad());
     }
     Ok((hz, duty))
+}
+
+/// Parses `--pulse-train pin@high_us:low_us,...`: the pin and each step's times, µs.
+pub fn parse_pulse_train(value: &str) -> Result<(sh7059::pins::Pin, Vec<(f64, f64)>), String> {
+    let bad = || {
+        format!(
+            "--pulse-train wants pin@high_us:low_us,... (pin TI0A-D, TI10 or TIO3A-TIO5D, \
+             times above 0), got '{value}'"
+        )
+    };
+    let (pin, steps) = value.split_once('@').ok_or_else(bad)?;
+    let pin = sh7059::pins::Pin::parse(pin).ok_or_else(bad)?;
+    let steps = steps
+        .split(',')
+        .map(|s| {
+            let (h, l) = s.split_once(':')?;
+            let (h, l): (f64, f64) = (h.trim().parse().ok()?, l.trim().parse().ok()?);
+            (h > 0.0 && l > 0.0 && h.is_finite() && l.is_finite()).then_some((h, l))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(bad)?;
+    Ok((pin, steps))
 }
 
 /// Parses `--adc channel:code`.
@@ -303,6 +363,7 @@ fn parse_ecu(
         peers: "abs".into(),
         status: Vec::new(),
         aot: None,
+        pulse_trains: Vec::new(),
     };
     let (mut flash, mut args) = (None, Vec::new());
     let mut it = rest.iter().peekable();
@@ -345,6 +406,10 @@ fn parse_ecu(
             }
             "--status" => o.status.push(parse_status(value)?),
             "--aot" => o.aot = Some(PathBuf::from(value)),
+            "--pulse-train" => {
+                parse_pulse_train(value)?;
+                o.pulse_trains.push(value.clone());
+            }
             "--sensors" => {
                 if !["on", "idle", "off"].contains(&value.as_str()) {
                     return Err(format!("--sensors is on, idle or off, not '{value}'"));
@@ -419,6 +484,101 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 return Err("obd needs at least one ELM327 command, like 0100".into());
             }
             Ok(Command::Obd(o, args))
+        }
+        "boot" => {
+            let (mut a2l, mut show, mut sample) = (None, Vec::new(), 0u64);
+            let (ecu, args) = parse_ecu("boot", rest, &mut |opt, value| match opt {
+                "--a2l" => {
+                    a2l = Some(PathBuf::from(value.ok_or("--a2l needs a file")?));
+                    Ok(true)
+                }
+                "--show" => {
+                    show.push(value.ok_or("--show needs a name")?.clone());
+                    Ok(true)
+                }
+                "--sample" => {
+                    let v = value.ok_or("--sample needs a number of instructions")?;
+                    sample = v
+                        .replace('_', "")
+                        .parse()
+                        .map_err(|_| format!("bad --sample '{v}'"))?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            })?;
+            if let Some(a) = args.first() {
+                return Err(format!("boot takes no argument '{a}'"));
+            }
+            if !show.is_empty() && a2l.is_none() {
+                return Err("--show needs --a2l <file>".into());
+            }
+            Ok(Command::Boot(BootOptions {
+                ecu,
+                a2l,
+                show,
+                sample,
+            }))
+        }
+        "flashmap" => {
+            let (mut a2l, mut out, mut width, mut per) = (None, None, 512usize, 16u32);
+            let (ecu, args) = parse_ecu("flashmap", rest, &mut |opt, value| {
+                let v = || value.ok_or_else(|| format!("{opt} needs a value"));
+                match opt {
+                    "--a2l" => a2l = Some(PathBuf::from(v()?)),
+                    "--out" => out = Some(PathBuf::from(v()?)),
+                    "--width" => {
+                        width = v()?.parse().map_err(|_| "bad --width".to_string())?;
+                    }
+                    "--per" => per = v()?.parse().map_err(|_| "bad --per".to_string())?,
+                    _ => return Ok(false),
+                }
+                Ok(true)
+            })?;
+            if let Some(a) = args.first() {
+                return Err(format!("flashmap takes no argument '{a}'"));
+            }
+            if width == 0 || per == 0 {
+                return Err("--width and --per are above 0".into());
+            }
+            let out = out.ok_or("flashmap needs --out <map.png>")?;
+            Ok(Command::Flashmap(FlashmapOptions {
+                ecu,
+                a2l,
+                out,
+                width,
+                per,
+            }))
+        }
+        "caldiff" | "a2l" => {
+            let (mut a2l, mut a2l_b, mut show, mut files) = (None, None, Vec::new(), Vec::new());
+            let mut it = rest.iter();
+            while let Some(w) = it.next() {
+                let mut value = || it.next().ok_or_else(|| format!("{w} needs a value"));
+                match w.as_str() {
+                    "--a2l" => a2l = Some(PathBuf::from(value()?)),
+                    "--a2l-b" if cmd == "caldiff" => a2l_b = Some(PathBuf::from(value()?)),
+                    "--show" => show.push(value()?.clone()),
+                    o if o.starts_with("--") => return Err(format!("unknown option '{o}'")),
+                    _ => files.push(PathBuf::from(w)),
+                }
+            }
+            let a2l = a2l.ok_or_else(|| format!("{cmd} needs --a2l <file.a2l>"))?;
+            if cmd == "a2l" {
+                if let Some(f) = files.first() {
+                    return Err(format!("a2l takes no argument '{}'", f.display()));
+                }
+                return Ok(Command::A2l(A2lOptions { a2l, show }));
+            }
+            let [a, b]: [PathBuf; 2] = files
+                .try_into()
+                .map_err(|_| "caldiff needs two images: <a.bin> <b.bin>".to_string())?;
+            Ok(Command::Caldiff(CaldiffOptions {
+                a2l,
+                a2l_b,
+                a,
+                b,
+                show,
+            }))
         }
         "serve" => {
             let (mut port, mut flat_out) = (35000u16, false);
@@ -912,6 +1072,10 @@ pub fn run(cmd: &Command) -> Result<String, String> {
         Command::Touched(o) => touched::touched(o),
         Command::Actuators(o) => actuators::actuators(o),
         Command::Plant(o) => plant::plant(o),
+        Command::Boot(o) => cal::boot(o),
+        Command::Caldiff(o) => cal::caldiff(o),
+        Command::A2l(o) => cal::a2l(o),
+        Command::Flashmap(o) => cal::flashmap(o),
     }
 }
 
@@ -1209,6 +1373,15 @@ fn power_on(o: &EcuOptions) -> Result<Machine, String> {
             "tio3a",
             f64::from(hz),
             f64::from(duty) / 100.0,
+            engine::wheel::CYCLES_PER_S,
+            0,
+        )));
+    }
+    for t in &o.pulse_trains {
+        let (pin, steps) = parse_pulse_train(t)?;
+        pins.0.push(Box::new(sh7059::pins::PulseTrain::new(
+            pin,
+            &steps,
             engine::wheel::CYCLES_PER_S,
             0,
         )));

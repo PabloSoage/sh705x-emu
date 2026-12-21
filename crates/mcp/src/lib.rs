@@ -32,6 +32,10 @@ struct Ecu {
     can: CanLog,
     console: Console,
     breakpoints: Vec<u32>,
+    /// The interrupt counters over the last second of ECU time.
+    rates: debug::InterruptRates,
+    /// What an ASAP2 file describes, to read variables by name.
+    a2l: Option<session::a2l::Description>,
 }
 
 /// The server: at most one ECU at a time.
@@ -103,6 +107,7 @@ impl Server {
                 let n = num(a, "count").unwrap_or(1.0).max(1.0) as u64;
                 let stop = ecu.s.step(n);
                 ecu.can.collect(&mut ecu.s.m);
+                ecu.rates.sample(&ecu.s.m);
                 Ok(format!("{}\n{}", stopped(stop), status(ecu)))
             }
             "registers" => Ok(debug::registers(&ecu.s.m.cpu)),
@@ -266,11 +271,21 @@ impl Server {
                     lines[from..].join("\n")
                 })
             }
-            "interrupts" => Ok(debug::interrupts(&ecu.s.m)
-                .iter()
-                .map(|(v, n)| format!("vector {v:3}: {n}"))
-                .collect::<Vec<_>>()
-                .join("\n")),
+            "interrupts" => {
+                let rows = ecu.rates.rows(&ecu.s.m);
+                if rows.is_empty() {
+                    return Ok("none taken".into());
+                }
+                let mut out = vec!["level vector source         taken  per s".to_string()];
+                for i in rows {
+                    out.push(format!(
+                        "{:5} {:6} {:<14} {:6} {:6.1}",
+                        i.level, i.vector, i.name, i.taken, i.per_second
+                    ));
+                }
+                Ok(out.join("\n"))
+            }
+            "variables" => variables(ecu, a),
             "trace_maps" => {
                 let on = a.get("on").and_then(Value::as_bool).unwrap_or(true);
                 ecu.s.trace_maps(on);
@@ -331,7 +346,13 @@ impl Server {
             can: CanLog::default(),
             console: Console::default(),
             breakpoints: Vec::new(),
+            rates: debug::InterruptRates::default(),
+            a2l: None,
         });
+        if let Some(p) = str_arg(a, "a2l") {
+            let e = self.ecu.as_mut().expect("just set");
+            e.a2l = Some(read_a2l(p)?);
+        }
         let ecu = self.ecu.as_ref().expect("just set");
         Ok(format!(
             "powered on {flash_path}{} ({known}); at reset, ignition on\n{}",
@@ -343,6 +364,72 @@ impl Server {
             status(ecu)
         ))
     }
+}
+
+/// An ASAP2 file, read for values (Latin-1 where it is not UTF-8).
+fn read_a2l(path: &str) -> Result<session::a2l::Description, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
+    };
+    Ok(session::a2l::read(&text))
+}
+
+/// RAM variables by the names of the ASAP2 file: each name given, or up to 40 names that
+/// contain the text, with their values now.
+fn variables(ecu: &mut Ecu, a: &Value) -> ToolResult {
+    if let Some(p) = str_arg(a, "a2l") {
+        ecu.a2l = Some(read_a2l(p)?);
+    }
+    let d = ecu
+        .a2l
+        .as_ref()
+        .ok_or("no ASAP2 file: give a2l (here or to open)")?;
+    let names: Vec<String> = match a.get("names") {
+        Some(Value::Array(v)) => v
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect(),
+        Some(Value::String(t)) => vec![t.clone()],
+        _ => Vec::new(),
+    };
+    if names.is_empty() {
+        return Ok(format!(
+            "{} measurements, {} calibration objects; give names (or text in them)",
+            d.measurements.len(),
+            d.characteristics.len()
+        ));
+    }
+    let read = |x: u32| ecu.s.m.chip.peek(x);
+    let mut out = Vec::new();
+    for n in &names {
+        let found: Vec<&session::a2l::Measurement> = match d.measurement(n) {
+            Some(m) => vec![m],
+            None => {
+                let low = n.to_lowercase();
+                d.measurements
+                    .iter()
+                    .filter(|m| m.name.to_lowercase().contains(&low))
+                    .take(40)
+                    .collect()
+            }
+        };
+        if found.is_empty() {
+            out.push(format!("{n}: no measurement matches"));
+        }
+        for m in found {
+            out.push(format!(
+                "{} = {} {}  (0x{:08X} {:?})",
+                m.name,
+                m.value(&read),
+                m.unit,
+                m.address,
+                m.datatype
+            ));
+        }
+    }
+    Ok(out.join("\n"))
 }
 
 fn run(ecu: &mut Ecu, a: &Value) -> ToolResult {
@@ -372,6 +459,7 @@ fn run(ecu: &mut Ecu, a: &Value) -> ToolResult {
         let slice = until.map_or(40_000, |u| (u - s.m.cpu.instructions).min(40_000));
         stop = s.run(slice);
         ecu.can.collect(&mut s.m);
+        ecu.rates.sample(&s.m);
         if stop != Stop::Count {
             break;
         }
@@ -657,7 +745,8 @@ fn tools() -> Value {
                 "aot": { "type": "string", "description": "native library built for this flash by sh705x aot-compile" },
                 "peers": { "type": "string", "enum": ["abs", "car", "none"], "description": "other nodes on the bus (default abs)" },
                 "can": { "type": "array", "items": { "type": "string" }, "description": "periodic frames, id:data@ms, e.g. 1E9:0000000000000000@20" },
-                "engine": { "type": "string", "enum": ["ignition", "idle"], "description": "inputs at power-on (default ignition: still)" }
+                "engine": { "type": "string", "enum": ["ignition", "idle"], "description": "inputs at power-on (default ignition: still)" },
+                "a2l": { "type": "string", "description": "an ASAP2 file (.a2l) to read variables by name with" }
             }, "required": ["flash"] }
         },
         { "name": "close", "description": "Powers the ECU off.", "inputSchema": { "type": "object" } },
@@ -744,7 +833,15 @@ fn tools() -> Value {
             "description": "The latest frames on HCAN0: ECU time, who sent it (ECU, tool, node), id, data.",
             "inputSchema": { "type": "object", "properties": { "last": { "type": "integer", "default": 50 }, "id": addr } }
         },
-        { "name": "interrupts", "description": "Interrupts taken, per vector.", "inputSchema": { "type": "object" } },
+        { "name": "interrupts", "description": "Interrupts taken per vector, highest priority first: level, source, count, and rate over the last second of ECU time.", "inputSchema": { "type": "object" } },
+        {
+            "name": "variables",
+            "description": "RAM variables by the names of an ASAP2 file, converted to physical units: each name given, or up to 40 whose name contains the text.",
+            "inputSchema": { "type": "object", "properties": {
+                "names": { "type": "array", "items": { "type": "string" }, "description": "names, or text in them" },
+                "a2l": { "type": "string", "description": "an ASAP2 file to load first (else the one given to open)" }
+            } }
+        },
         {
             "name": "trace_maps",
             "description": "Starts (or stops) tracing every lookup of the calibration maps through the firmware's interpolation routines.",

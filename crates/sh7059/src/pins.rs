@@ -14,6 +14,37 @@ pub enum Pin {
     Tio(u8, u8),
 }
 
+impl Pin {
+    /// The pin a name gives: `TI0A`-`TI0D`, `TI10`, `TIO3A`-`TIO5D` (any case).
+    pub fn parse(name: &str) -> Option<Self> {
+        let n = name.to_ascii_uppercase();
+        let letter = |c: u8| (b'A'..=b'D').contains(&c).then(|| c - b'A');
+        if n == "TI10" {
+            return Some(Self::Ti10);
+        }
+        if let Some(r) = n.strip_prefix("TIO")
+            && let [ch @ b'3'..=b'5', g] = r.as_bytes()
+        {
+            return Some(Self::Tio(ch - b'0', letter(*g)?));
+        }
+        if let Some(r) = n.strip_prefix("TI0")
+            && let [g] = r.as_bytes()
+        {
+            return Some(Self::Ti0(letter(*g)?));
+        }
+        None
+    }
+
+    /// Its name in the manual.
+    pub fn name(self) -> String {
+        match self {
+            Self::Ti0(k) => format!("TI0{}", (b'A' + k) as char),
+            Self::Ti10 => "TI10".into(),
+            Self::Tio(ch, g) => format!("TIO{ch}{}", (b'A' + g) as char),
+        }
+    }
+}
+
 /// One edge: when, where, and the level after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Edge {
@@ -234,9 +265,104 @@ impl Stimulus for Pwm {
     }
 }
 
+/// A train of pulses that repeats on one pin: each step is high for one time, then low
+/// for another, and after the last step the first comes again. A PWM sensor whose duty
+/// moves (a level sender), or a pattern of pulses, given as times.
+#[derive(Clone, Debug)]
+pub struct PulseTrain {
+    /// The pin.
+    pub pin: Pin,
+    /// Each step: CPU cycles high, then low.
+    pub steps: Vec<(f64, f64)>,
+    step: usize,
+    /// Cycle of the next edge, kept fractional so the train does not drift.
+    next: f64,
+    high: bool,
+}
+
+impl PulseTrain {
+    /// A train of `steps` (µs high, µs low) on `pin`, its first rising edge at cycle
+    /// `start`, the CPU at `clock` cycles a second. Steps that are not both above 0 are
+    /// left out; with none left there are no edges.
+    pub fn new(pin: Pin, steps_us: &[(f64, f64)], clock: f64, start: u64) -> Self {
+        let per_us = clock / 1e6;
+        Self {
+            pin,
+            steps: steps_us
+                .iter()
+                .filter(|(h, l)| *h > 0.0 && *l > 0.0)
+                .map(|(h, l)| (h * per_us, l * per_us))
+                .collect(),
+            step: 0,
+            next: start as f64,
+            high: false,
+        }
+    }
+}
+
+impl Stimulus for PulseTrain {
+    fn peek(&self) -> Option<Edge> {
+        (!self.steps.is_empty()).then_some(Edge {
+            at: self.next as u64,
+            pin: self.pin,
+            high: !self.high,
+        })
+    }
+
+    fn take(&mut self) -> Option<Edge> {
+        let e = self.peek()?;
+        self.high = !self.high;
+        let (h, l) = self.steps[self.step];
+        if self.high {
+            self.next += h;
+        } else {
+            self.next += l;
+            self.step = (self.step + 1) % self.steps.len();
+        }
+        Some(e)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pins_read_and_write_their_names() {
+        for n in ["TI0A", "TI0D", "TI10", "TIO3A", "TIO5D"] {
+            assert_eq!(Pin::parse(n).map(Pin::name).as_deref(), Some(n));
+        }
+        assert_eq!(Pin::parse("tio4b"), Some(Pin::Tio(4, 1)));
+        for n in ["TI0E", "TIO6A", "TIO2A", "TI1", ""] {
+            assert_eq!(Pin::parse(n), None, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_pulse_train_repeats_its_steps() {
+        // 80 cycles a µs: (1 µs, 2 µs) then (3 µs, 4 µs)
+        let mut t = PulseTrain::new(Pin::Tio(4, 0), &[(1.0, 2.0), (3.0, 4.0)], 80e6, 10);
+        let at: Vec<(u64, bool)> = std::iter::from_fn(|| t.take())
+            .take(6)
+            .map(|e| (e.at, e.high))
+            .collect();
+        assert_eq!(
+            at,
+            [
+                (10, true),
+                (90, false),
+                (250, true),
+                (490, false),
+                (810, true),
+                (890, false)
+            ]
+        );
+        assert!(
+            PulseTrain::new(Pin::Ti10, &[(0.0, 1.0)], 80e6, 0)
+                .peek()
+                .is_none()
+        );
+    }
 
     #[test]
     fn a_square_wave_merged_with_a_script() {

@@ -82,6 +82,8 @@ pub enum Cmd {
     LoadPlugin(Vec<u8>, String),
     /// Unload the plugin at this index.
     UnloadPlugin(usize),
+    /// Record which instructions run (for the flash map), or stop.
+    Coverage(bool),
     /// End the thread.
     Quit,
 }
@@ -96,7 +98,7 @@ pub struct Snapshot {
     /// Why it last stopped.
     pub stop: Option<Stop>,
     /// Interrupts taken, per vector, for the vectors that have any.
-    pub interrupts: Vec<(usize, u64)>,
+    pub interrupts: Vec<session::debug::Interrupt>,
     /// The latest CAN frames, oldest first.
     pub can: VecDeque<CanEvent>,
     /// Address of the memory window.
@@ -134,12 +136,18 @@ pub struct Snapshot {
     pub drive: Option<session::drive::Moment>,
     /// The history the engine view draws (the same one in every snapshot).
     pub scope: Arc<Mutex<Scope>>,
+    /// The variables watched, with their history (the same list in every snapshot; the
+    /// window adds and removes them, this thread samples them).
+    pub variables: Arc<Mutex<session::watch::Watchlist>>,
     /// The maps the firmware reads, while they are traced.
     pub maps: Option<Arc<Mutex<session::maps::MapTrace>>>,
     /// What the next stop waits for.
     pub watch: Option<session::Watch>,
     /// The pins as waveforms, while the oscilloscope is on.
     pub osc: Option<Arc<Mutex<session::osc::Osc>>>,
+    /// The flash addresses of the instructions run since coverage was turned on, renewed
+    /// about once a second, while it is on.
+    pub covered: Option<Arc<Vec<u32>>>,
     /// The plugins loaded.
     pub plugins: Vec<plugins::Status>,
     /// What the last plugin load did.
@@ -172,7 +180,11 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
     let (mut rt_cycle, mut rt_wall, mut rt_factor) = (ecu.m.cpu.cycles, Instant::now(), 0.0);
     let mut published = Instant::now() - Duration::from_secs(1);
     let scope = shared.lock().expect("snapshot lock").scope.clone();
+    let variables = shared.lock().expect("snapshot lock").variables.clone();
     let mut plugin_note = None;
+    let mut rates = session::debug::InterruptRates::default();
+    let mut covered: Option<Arc<Vec<u32>>> = None;
+    let mut covered_at = Instant::now();
     loop {
         // Orders: wait for one while paused, take what is there while running.
         let first = if running {
@@ -273,6 +285,15 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
                     console.line(&mut ecu, &mut can, &line);
                     (pace_cycle, pace_wall) = (ecu.m.cpu.cycles, Instant::now());
                 }
+                Cmd::Coverage(on) => {
+                    if on && ecu.m.coverage.is_none() {
+                        ecu.m.enable_coverage();
+                        covered = Some(Arc::default());
+                    } else if !on {
+                        ecu.m.coverage = None;
+                        covered = None;
+                    }
+                }
                 Cmd::Quit => return,
             }
             next = cmds.try_recv().ok();
@@ -316,9 +337,15 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
             (rt_cycle, rt_wall) = (m.cpu.cycles, Instant::now());
         }
         ecu.sample(&mut scope.lock().expect("scope lock"), !running);
+        rates.sample(&ecu.m);
+        variables.lock().expect("watch lock").sample(&ecu.m);
+        if covered.is_some() && covered_at.elapsed() >= Duration::from_secs(1) {
+            covered = Some(Arc::new(ecu.m.covered()));
+            covered_at = Instant::now();
+        }
         if published.elapsed() >= Duration::from_millis(30) {
             let m = &ecu.m;
-            let interrupts = session::debug::interrupts(m);
+            let interrupts = rates.rows(m);
             let snap = Snapshot {
                 cpu: m.cpu.clone(),
                 running,
@@ -347,9 +374,11 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
                 plant: ecu.plant,
                 drive: ecu.drive(),
                 scope: scope.clone(),
+                variables: variables.clone(),
                 maps: ecu.maps.clone(),
                 watch: ecu.watching(),
                 osc: ecu.osc.clone(),
+                covered: covered.clone(),
                 plugins: ecu.plugins.status(),
                 plugin_note: plugin_note.clone(),
             };
@@ -384,9 +413,11 @@ pub fn first_snapshot(m: &Machine, engine: &Engine) -> Snapshot {
         plant: None,
         drive: None,
         scope: Arc::default(),
+        variables: Arc::default(),
         maps: None,
         watch: None,
         osc: None,
+        covered: None,
         plugins: Vec::new(),
         plugin_note: None,
     }

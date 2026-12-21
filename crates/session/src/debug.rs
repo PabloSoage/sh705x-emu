@@ -310,6 +310,114 @@ pub fn interrupts(m: &Machine) -> Vec<(usize, u64)> {
         .collect()
 }
 
+/// The source of an interrupt vector of the modelled peripherals (manual table 7.3).
+pub fn vector_name(v: usize) -> String {
+    const ABCD: [char; 8] = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+    const HCAN: [&str; 4] = ["ERS", "OVR", "RM", "SLE"];
+    match v {
+        72 | 74 | 76 | 78 => format!("DEI{}", (v - 72) / 2),
+        84 | 86 | 88 | 90 => format!("ICI0{}", ABCD[(v - 84) / 2]),
+        92 => "OVI0".into(),
+        96..=103 => format!("IMI1{}", ABCD[v - 96]),
+        104 => "OVI1A".into(),
+        108..=115 => format!("CMI2{}", ABCD[v - 108]),
+        116 => "OVI2".into(),
+        120..=123 => format!("IMI3{}", ABCD[v - 120]),
+        124 => "OVI3".into(),
+        128..=131 => format!("IMI4{}", ABCD[v - 128]),
+        132 => "OVI4".into(),
+        136..=139 => format!("IMI5{}", ABCD[v - 136]),
+        140 => "OVI5".into(),
+        144..=147 => format!("CMI6{}", ABCD[v - 144]),
+        148..=151 => format!("CMI7{}", ABCD[v - 148]),
+        152..=167 => format!("OSI8{}", (b'A' + (v - 152) as u8) as char),
+        176 => "CMI10A".into(),
+        178 => "CMI10B".into(),
+        180 => "ICI10A/CMI10G".into(),
+        188 => "CMTI0".into(),
+        190 => "ADI0".into(),
+        192 => "CMTI1".into(),
+        194 => "ADI1".into(),
+        196 => "ADI2".into(),
+        220..=223 => format!("HCAN0 {}", HCAN[v - 220]),
+        224 => "ITI (WDT)".into(),
+        228..=231 => format!("HCAN1 {}", HCAN[v - 228]),
+        _ => String::new(),
+    }
+}
+
+/// One interrupt vector as the Interrupts view shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Interrupt {
+    /// Vector number.
+    pub vector: usize,
+    /// Its source, if a modelled peripheral's.
+    pub name: String,
+    /// The priority level it was last taken at.
+    pub level: u8,
+    /// Taken since power-on.
+    pub taken: u64,
+    /// Taken per second of ECU time, over the last second of it.
+    pub per_second: f64,
+}
+
+/// The interrupt counters over the last second of ECU time, for the rate of each vector.
+#[derive(Clone, Debug, Default)]
+pub struct InterruptRates {
+    /// (CPU cycle, counters), oldest first, one every [`InterruptRates::EVERY`] cycles
+    /// at most.
+    history: VecDeque<(u64, Box<[u64; 256]>)>,
+}
+
+impl InterruptRates {
+    /// CPU cycles between two samples kept: 10 ms of ECU time.
+    const EVERY: u64 = 10_000 * CYCLES_PER_US;
+    /// The window the rate is over: one second of ECU time.
+    const WINDOW: u64 = 1_000_000 * CYCLES_PER_US;
+
+    /// Keeps the counters now, if the last sample is old enough.
+    pub fn sample(&mut self, m: &Machine) {
+        let now = m.cpu.cycles;
+        if let Some(&(last, _)) = self.history.back() {
+            if now < last {
+                self.history.clear(); // the machine went back (a reset)
+            } else if now - last < Self::EVERY {
+                return;
+            }
+        }
+        self.history.push_back((now, m.interrupts.clone()));
+        // Keep one sample at least a window old, to measure from.
+        while self.history.len() > 2 && now - self.history[1].0 >= Self::WINDOW {
+            self.history.pop_front();
+        }
+    }
+
+    /// Every vector taken, highest priority first, with its rate over the last second
+    /// of ECU time (or over what there is of it, when less has run).
+    pub fn rows(&self, m: &Machine) -> Vec<Interrupt> {
+        let now = m.cpu.cycles;
+        let base = self.history.front().filter(|(at, _)| *at < now);
+        let mut out: Vec<Interrupt> = (0..256)
+            .filter(|&v| m.interrupts[v] > 0)
+            .map(|v| {
+                let per_second = base.map_or(0.0, |(at, n)| {
+                    let s = (now - at) as f64 / (CYCLES_PER_US as f64 * 1e6);
+                    m.interrupts[v].saturating_sub(n[v]) as f64 / s
+                });
+                Interrupt {
+                    vector: v,
+                    name: vector_name(v),
+                    level: m.interrupt_levels[v],
+                    taken: m.interrupts[v],
+                    per_second,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| b.level.cmp(&a.level).then(a.vector.cmp(&b.vector)));
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

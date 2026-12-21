@@ -14,6 +14,8 @@ enum Tab {
     Can,
     Interrupts,
     Console,
+    Variables,
+    Plot,
 }
 
 /// The interface state.
@@ -57,6 +59,16 @@ pub struct App {
     pub plugins_view: bool,
     /// Its state.
     plugins: crate::pluginview::PluginView,
+    /// The RAM variables the imported ASAP2 files describe, to watch by name.
+    pub(crate) a2l_vars: Arc<Vec<session::a2l::Measurement>>,
+    /// What the Variables and Plot tabs show.
+    pub(crate) vars: crate::varview::VarView,
+    /// What the imported ASAP2 files describe, together.
+    pub(crate) a2l_desc: Option<Arc<session::a2l::Description>>,
+    /// The flash map window is open (and the code run recorded).
+    pub(crate) flash_view: bool,
+    /// Its state.
+    flashmap: crate::flashview::FlashView,
 }
 
 impl App {
@@ -87,11 +99,35 @@ impl App {
             settle: 0,
             plugins_view: false,
             plugins: Default::default(),
+            a2l_vars: Arc::default(),
+            vars: Default::default(),
+            a2l_desc: None,
+            flash_view: false,
+            flashmap: Default::default(),
         }
     }
 
     pub(crate) fn send(&self, c: Cmd) {
         let _ = self.cmds.send(c);
+    }
+
+    /// Names what an ASAP2 file describes, and keeps its variables to watch by name.
+    pub(crate) fn import_a2l(&mut self, a: session::names::A2l) {
+        let d = Arc::make_mut(self.a2l_desc.get_or_insert_with(Arc::default));
+        d.characteristics
+            .extend(a.description.characteristics.iter().cloned());
+        d.axis_objects
+            .extend(a.description.axis_objects.iter().cloned());
+        let vars = Arc::make_mut(&mut self.a2l_vars);
+        for m in &a.description.measurements {
+            if !vars
+                .iter()
+                .any(|v| v.name == m.name && v.address == m.address)
+            {
+                vars.push(m.clone());
+            }
+        }
+        self.send(Cmd::ImportA2l(a));
     }
 
     /// Opens these windows, side by side to the right of the code.
@@ -260,6 +296,13 @@ impl App {
                 {
                     self.send(Cmd::ScopePins(self.scope_view));
                 }
+                if ui
+                    .toggle_value(&mut self.flash_view, "Flash map")
+                    .on_hover_text("The whole flash: code run, the A2L's calibration data, the maps found")
+                    .changed()
+                {
+                    self.send(Cmd::Coverage(self.flash_view));
+                }
                 ui.toggle_value(&mut self.plugins_view, "Plugins")
                     .on_hover_text("Plugins: WebAssembly modules beside the ECU, on its bus and in its memory");
                 if ui
@@ -334,6 +377,34 @@ impl App {
                     crate::view::show(ui, &scope, &mut self.view, now_us);
                 });
             self.engine_view = open;
+        }
+
+        if self.flash_view {
+            let mut open = true;
+            let mut clicked = None;
+            egui::Window::new("Flash map")
+                .open(&mut open)
+                .default_size([820.0, 420.0])
+                .default_pos([240.0, 90.0])
+                .vscroll(true)
+                .show(root.ctx(), |ui| {
+                    clicked = crate::flashview::show(
+                        ui,
+                        &mut self.flashmap,
+                        &self.flash,
+                        s.covered.as_ref(),
+                        self.a2l_desc.as_deref(),
+                    );
+                });
+            if let Some(a) = clicked {
+                self.follow = false;
+                self.code_at = a & !1;
+                self.code_text = format!("{:08X}", self.code_at);
+            }
+            if !open {
+                self.flash_view = false;
+                self.send(Cmd::Coverage(false));
+            }
         }
 
         if self.plugins_view {
@@ -423,7 +494,7 @@ impl App {
                     }
                     crate::mapview::Action::Name(p) => self.send(Cmd::NameVariables(p)),
                     crate::mapview::Action::Labels(l) => self.send(Cmd::LabelMaps(l)),
-                    crate::mapview::Action::A2l(a) => self.send(Cmd::ImportA2l(a)),
+                    crate::mapview::Action::A2l(a) => self.import_a2l(a),
                     crate::mapview::Action::BreakTest(i) => {
                         self.send(Cmd::BreakOnTest(i));
                         if i.is_some() {
@@ -672,6 +743,8 @@ impl App {
                     ui.selectable_value(&mut self.tab, Tab::Can, "CAN");
                     ui.selectable_value(&mut self.tab, Tab::Memory, "Memory");
                     ui.selectable_value(&mut self.tab, Tab::Interrupts, "Interrupts");
+                    ui.selectable_value(&mut self.tab, Tab::Variables, "Variables");
+                    ui.selectable_value(&mut self.tab, Tab::Plot, "Plot");
                 });
                 ui.separator();
                 match self.tab {
@@ -743,13 +816,35 @@ impl App {
                                 }
                             });
                     }
+                    Tab::Variables => {
+                        crate::varview::variables(ui, &mut self.vars, &self.a2l_vars, &s.variables);
+                    }
+                    Tab::Plot => crate::varview::plot(ui, &mut self.vars, &s.variables),
                     Tab::Interrupts => {
                         egui::ScrollArea::vertical()
                             .id_salt("interrupts")
                             .show(ui, |ui| {
-                                for (v, n) in &s.interrupts {
-                                    ui.monospace(format!("vector {v:3}: {n}"));
-                                }
+                                ui.label(
+                                    "Highest priority first; the rate is over the last second \
+                                     of ECU time.",
+                                );
+                                egui::Grid::new("interrupt-grid")
+                                    .striped(true)
+                                    .num_columns(5)
+                                    .show(ui, |ui| {
+                                        for h in ["level", "vector", "source", "taken", "per s"] {
+                                            ui.strong(h);
+                                        }
+                                        ui.end_row();
+                                        for i in &s.interrupts {
+                                            ui.monospace(i.level.to_string());
+                                            ui.monospace(format!("{:3}", i.vector));
+                                            ui.monospace(&i.name);
+                                            ui.monospace(i.taken.to_string());
+                                            ui.monospace(format!("{:.1}", i.per_second));
+                                            ui.end_row();
+                                        }
+                                    });
                             });
                     }
                 }
@@ -1008,7 +1103,13 @@ mod tests {
             from: Origin::Ecu,
             frame: sh7059::hcan::Frame::standard(0x7E8, &[2, 0x41, 0]),
         });
-        snap.interrupts = vec![(192, 3)];
+        snap.interrupts = vec![session::debug::Interrupt {
+            vector: 192,
+            name: session::debug::vector_name(192),
+            level: 9,
+            taken: 3,
+            per_second: 1000.0,
+        }];
         snap.plant = Some(engine::plants::State::default());
         // Some history for the engine view: the crank turning, an injector pulse.
         {
@@ -1029,7 +1130,34 @@ mod tests {
         app.breakpoints.push(0x1002);
         app.engine_view = true;
         let ctx = egui::Context::default();
-        for tab in [Tab::Console, Tab::Can, Tab::Memory, Tab::Interrupts] {
+        {
+            let mut wl = app.shared.lock().unwrap().variables.lock().unwrap().clone();
+            wl.add(session::watch::at_address(
+                0xFFFE_B7E4,
+                session::a2l::Datatype::F32,
+            ));
+            for i in 0..100 {
+                wl.vars[0]
+                    .history
+                    .push_back((i as f64 * 2.0, (i % 10) as f64));
+            }
+            *app.shared.lock().unwrap().variables.lock().unwrap() = wl;
+        }
+        app.a2l_vars = Arc::new(vec![session::watch::at_address(
+            0xFFFE_B000,
+            session::a2l::Datatype::U8,
+        )]);
+        app.vars.find = "fffe".into();
+        app.flash_view = true;
+        app.a2l_desc = Some(Arc::new(session::a2l::read(&demo_a2l(&app.flash))));
+        for tab in [
+            Tab::Console,
+            Tab::Can,
+            Tab::Memory,
+            Tab::Interrupts,
+            Tab::Variables,
+            Tab::Plot,
+        ] {
             app.tab = tab;
             for _ in 0..2 {
                 frame(&ctx, &mut app);
@@ -1430,7 +1558,12 @@ mod tests {
             "ASAP2_VERSION 1 51\n/begin PROJECT DEMO \"\" /begin MODULE ECU \"\"\n\
              /begin COMPU_METHOD CM_rpm \"\" LINEAR \"%6.1\" \"rpm\" COEFFS_LINEAR 1 0 /end COMPU_METHOD\n\
              /begin COMPU_METHOD CM_nm \"\" LINEAR \"%6.1\" \"Nm\" COEFFS_LINEAR 1 0 /end COMPU_METHOD\n\
-             /begin COMPU_METHOD CM_mpa \"\" LINEAR \"%6.2\" \"MPa\" COEFFS_LINEAR 1 0 /end COMPU_METHOD\n",
+             /begin COMPU_METHOD CM_mpa \"\" LINEAR \"%6.2\" \"MPa\" COEFFS_LINEAR 1 0 /end COMPU_METHOD\n\
+             /begin RECORD_LAYOUT RL_f32 FNC_VALUES 1 FLOAT32_IEEE ROW_DIR DIRECT /end RECORD_LAYOUT\n\
+             /begin RECORD_LAYOUT RL_u8 FNC_VALUES 1 UBYTE ROW_DIR DIRECT /end RECORD_LAYOUT\n\
+             /begin RECORD_LAYOUT RL_s8 FNC_VALUES 1 SBYTE ROW_DIR DIRECT /end RECORD_LAYOUT\n\
+             /begin RECORD_LAYOUT RL_u16 FNC_VALUES 1 UWORD ROW_DIR DIRECT /end RECORD_LAYOUT\n\
+             /begin RECORD_LAYOUT RL_s16 FNC_VALUES 1 SWORD ROW_DIR DIRECT /end RECORD_LAYOUT\n",
         );
         let ram = engine::software::KNOWN[0].ram;
         for (name, desc, cm, a) in [
@@ -1450,8 +1583,25 @@ mod tests {
                 d => format!("{}_{:06X}", if m.dims() == 3 { "Map" } else { "Curve" }, d),
             };
             let kind = if m.dims() == 3 { "MAP" } else { "CURVE" };
+            let layout = match m.cell {
+                session::maps::Cell::Float => "RL_f32",
+                session::maps::Cell::U8 => "RL_u8",
+                session::maps::Cell::S8 => "RL_s8",
+                session::maps::Cell::U16 => "RL_u16",
+                session::maps::Cell::S16 => "RL_s16",
+            };
+            let mut axes = String::new();
+            for n in [m.nx(), m.ny()]
+                .iter()
+                .take(if m.dims() == 3 { 2 } else { 1 })
+            {
+                axes += &format!(
+                    "/begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY CM_rpm {n} 0 1 /end AXIS_DESCR "
+                );
+            }
             s += &format!(
-                "/begin CHARACTERISTIC {name} \"demo\" {kind} 0x{:06X} RL 0 CM_rpm 0 1 /end CHARACTERISTIC\n",
+                "/begin CHARACTERISTIC {name} \"demo\" {kind} 0x{:06X} {layout} 0 CM_rpm 0 1 \
+                 {axes}/end CHARACTERISTIC\n",
                 m.z_at
             );
         }
@@ -1557,7 +1707,7 @@ mod tests {
         };
         let a2l = session::names::read_a2l(&demo_a2l(&app.flash));
         let (vars, data) = (a2l.vars.len(), a2l.data.len());
-        app.send(Cmd::ImportA2l(a2l));
+        app.import_a2l(a2l);
         wait_for(&app.shared, |s| {
             s.maps
                 .as_ref()
@@ -1574,6 +1724,48 @@ mod tests {
             .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
         h.run_steps(3);
         let path = dir.join("gui-maps-a2l.png");
+        h.render().unwrap().save(&path).unwrap();
+        eprintln!("{}", path.display());
+        // The A2L's variables watched by name and plotted over 5 s of ECU time, and the
+        // interrupts by priority with their rates.
+        let app = h.state_mut();
+        app.maps_view = false;
+        let vars = app.shared.lock().unwrap().variables.clone();
+        for m in app.a2l_vars.iter() {
+            vars.lock().unwrap().add(m.clone());
+        }
+        app.vars.find = "rail".into();
+        wait_for(&app.shared, |s| {
+            s.variables
+                .lock()
+                .unwrap()
+                .vars
+                .first()
+                .is_some_and(|w| w.history.len() > 1500)
+        });
+        for (tab, name) in [
+            (Tab::Variables, "variables"),
+            (Tab::Plot, "plot"),
+            (Tab::Interrupts, "interrupts"),
+        ] {
+            h.state_mut().tab = tab;
+            h.run_steps(3);
+            let path = dir.join(format!("gui-{name}.png"));
+            h.render().unwrap().save(&path).unwrap();
+            eprintln!("{}", path.display());
+        }
+        // The flash map: the code run in the next seconds, the A2L's data, the maps.
+        let app = h.state_mut();
+        app.flash_view = true;
+        app.send(Cmd::Coverage(true));
+        wait_for(&app.shared, |s| {
+            s.covered.as_ref().is_some_and(|c| c.len() > 20_000)
+        });
+        std::thread::sleep(Duration::from_millis(1100));
+        h.run_steps(3);
+        std::thread::sleep(Duration::from_millis(1100));
+        h.run_steps(3);
+        let path = dir.join("gui-flashmap.png");
         h.render().unwrap().save(&path).unwrap();
         eprintln!("{}", path.display());
         h.state().send(Cmd::Quit);

@@ -241,6 +241,8 @@ pub struct A2l {
     pub vars: BTreeMap<u32, Name>,
     /// Calibration data, by the address of its cells (or of the value).
     pub data: BTreeMap<u32, Name>,
+    /// The same file read for values: types, conversions and axes.
+    pub description: crate::a2l::Description,
 }
 
 /// Whether `text` looks like an ASAP2 file.
@@ -319,6 +321,10 @@ fn a2l_number(s: &str) -> Option<u32> {
 /// from its `COMPU_METHOD`; a description, when there is one, follows the name. Blocks it
 /// cannot read are skipped.
 pub fn read_a2l(text: &str) -> A2l {
+    let mut out = A2l {
+        description: crate::a2l::read(text),
+        ..A2l::default()
+    };
     let t = a2l_tokens(text);
     // units of the conversions: COMPU_METHOD name "desc" kind "format" "unit"
     let mut units: BTreeMap<&str, &str> = BTreeMap::new();
@@ -339,7 +345,6 @@ pub fn read_a2l(text: &str) -> A2l {
         let unit = units.get(conv).copied().filter(|u| *u != "-").unwrap_or("");
         Name::new(&text, unit, How::Label)
     };
-    let mut out = A2l::default();
     let mut i = 0;
     while i + 1 < t.len() {
         if t[i] != "/begin" {

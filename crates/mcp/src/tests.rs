@@ -221,3 +221,31 @@ fn on_a_dump_it_idles_and_answers() {
     assert!(!t.starts_with("0 maps"), "{t}");
     assert!(ok(&mut s, "status", json!({})).contains("native code: no library"));
 }
+
+#[test]
+fn variables_read_by_their_a2l_names() {
+    let f = synthetic();
+    let a2l = f.with_extension("a2l");
+    std::fs::write(
+        &a2l,
+        "/begin COMPU_METHOD CM \"\" LINEAR \"%6.1\" \"rpm\" COEFFS_LINEAR 0.5 0 /end COMPU_METHOD
+         /begin MEASUREMENT n_eng \"speed\" UWORD CM 0 0 0 8000 ECU_ADDRESS 0xFFFF0000 /end MEASUREMENT",
+    )
+    .unwrap();
+    let mut s = Server::default();
+    ok(&mut s, "open", json!({ "flash": f, "a2l": a2l }));
+    ok(
+        &mut s,
+        "write_memory",
+        json!({ "address": "0xFFFF0000", "bytes": "0BB8" }),
+    );
+    let t = ok(&mut s, "variables", json!({ "names": ["eng"] }));
+    assert!(t.contains("n_eng = 1500 rpm"), "{t}");
+    let t = ok(&mut s, "variables", json!({ "names": ["nothing"] }));
+    assert!(t.contains("no measurement matches"), "{t}");
+    ok(&mut s, "run", json!({ "ms": 30 }));
+    let t = ok(&mut s, "interrupts", json!({}));
+    assert!(t.contains("none taken") || t.contains("level"), "{t}");
+    let _ = std::fs::remove_file(f);
+    let _ = std::fs::remove_file(a2l);
+}
