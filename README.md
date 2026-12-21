@@ -32,7 +32,7 @@ running.*
 | 0 | Boot in Ghidra's p-code emulator: find where the firmware waits on hardware | done |
 | 1 | SH-2E core (integer and FPU) and memory map, in Rust | done |
 | 2 | Interrupt controller and on-chip peripherals (ATU-II, CMT, WDT, DMAC, SCI, A/D, HCAN) | done for what this firmware uses: INTC, CMT, WDT, DMAC, SCI, A/D, HCAN-II, the module stop register, and the ATU-II's input captures (channel 0, and the general registers of channels 3 to 5), tooth channel, one-shot pulses and PWM outputs. The firmware runs the WDT as an interval timer and times a loop by its overflows |
-| 3 | The Denso board: EEPROM, external chips, pin-to-sensor map | done for what the firmware checks: the four EEPROMs (their order checked), the status chips that watch the output stages, the injector driver on SCI0, the fault lines; 25 of the 32 analog inputs named |
+| 3 | The Denso board: EEPROM, external chips, pin-to-sensor map | done for what the firmware checks: the four EEPROMs (their order checked), the status chips that watch the output stages, the injector driver on SCI0, the fault lines; 25 of the 32 analog inputs named and two more identified by the fault codes their range checks report (AN5 a third exhaust temperature, P242C/D; AN16 a second wideband oxygen voltage, P0131/2) |
 | 4 | Diagnostics over the emulated CAN bus | done: OBD and GMLAN through an ELM327 on TCP and an emulated Scanmatik SM3 |
 | 5 | Simulated engine | done up to injection: crank and cam wheels, sensors in physical units, the car's other nodes on the bus, plants for the SCV, EGR, fresh air and turbocharger, and the crankshaft on the firmware's torque. The injector outputs are modelled and fire when the firmware may inject; the public build keeps them off, because the immobilizer's other side is not emulated here, by choice |
 | 6 | Validation against a real ECU, with an FPGA-driven bench | half done: the car's recorded diagnostic answers come back from the emulator with the same shape, 108 of 231 byte for byte, the rest differing only in live values and counters (T-6.1). The FPGA bench driving a real ECU (T-6.2) needs an ECU on the bench: not started |
@@ -541,6 +541,19 @@ phone's storage.
 |---|---|
 | <img src="docs/img/app-maps.png" width="300" alt="The app's maps tab: a map read at engine speed and coolant temperature, as a heat map"> | <img src="docs/img/app-maps-surface.png" width="300" alt="The same map as a surface"> |
 | Read at engine speed (the firmware's own routine) and coolant temperature (found by moving the sensor), the firmware at 750 rpm and 77 °C. | The same map as a surface, turned with a finger. |
+
+As in the window, a map can be changed in the emulated ECU: tap a cell (heat map or table),
+type its value and the flash image changes, and so does the copy in RAM when that is where
+the firmware reads it. A map can be put back as loaded, and the changed flash saved to the
+phone (its checksum not recomputed: for the emulator and for study, not for an ECU).
+"Compare with…" reads another flash: Δ marks the cells each map changes and the filter DIFF
+lists those maps. The engine tab also runs flat out, plays a recorded drive (the CSV the
+window's `--drive` reads) and sets any A/D input as a raw code.
+
+| Changing a map |
+|---|
+| <img src="docs/img/app-maps-edit.png" width="300" alt="The app's maps tab: a cell changed in the table, the map listed with the cells it changes against another flash"> |
+| A cell of 09DF2C set to 14.5 (✎1), the map compared with a flash saved from the app with another cell changed (Δ2). |
 
 The window's debugger is there too, under "Debug": the code around the PC (or any
 address) with the literal each PC-relative load reads, a breakpoint set or cleared with a

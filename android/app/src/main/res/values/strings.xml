@@ -196,4 +196,20 @@
     <string name="debug_send">Send</string>
     <string name="debug_console_hint">e.g. 0100, 010C, 03, 0902, ATSH7E0, 1A92</string>
     <string name="debug_no_console">Nothing sent yet.</string>
+    <string name="recorded_drive">Recorded drive…</string>
+    <string name="drive_at">Drive: %1$.1f s of %2$.1f s</string>
+    <string name="flat_out">Flat out</string>
+    <string name="raw_adc">Raw A/D codes</string>
+    <string name="raw_adc_hide">Hide the raw A/D codes</string>
+    <string name="compare_with">Compare with…</string>
+    <string name="compared_with">Compared with %1$s: Δ marks the cells it changes; filter DIFF lists those maps.</string>
+    <string name="comparing_with">Comparing with %1$s.</string>
+    <string name="flash_saved">Saved: %1$d bytes.</string>
+    <string name="edit_hint">Tap a cell (heat map or table) to change it in the emulated ECU.</string>
+    <string name="edit_cell_3d">X %1$s, Y %2$s:</string>
+    <string name="edit_cell_2d">X %1$s:</string>
+    <string name="edit_set">Set</string>
+    <string name="edit_revert">Revert this map (%1$d cells)</string>
+    <string name="edit_save">Save flash as…</string>
+    <string name="edit_save_hint">Only the emulator changes. The saved flash keeps its old checksum: for the emulator and for study, not for an ECU.</string>
 </resources>

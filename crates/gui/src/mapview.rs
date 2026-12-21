@@ -259,38 +259,6 @@ pub enum Action {
     SaveFlash,
 }
 
-/// The bytes that store `v` in one of `map`'s cells, if it fits its format.
-pub(crate) fn encode(map: &Map, v: f32) -> Result<Vec<u8>, String> {
-    use session::maps::Cell;
-    if !v.is_finite() {
-        return Err("not a number".into());
-    }
-    let (lo, hi, bytes) = match map.cell {
-        Cell::Float => return Ok(v.to_bits().to_be_bytes().to_vec()),
-        Cell::U8 => (0.0, 255.0, 1),
-        Cell::S8 => (-128.0, 127.0, 1),
-        Cell::U16 => (0.0, 65535.0, 2),
-        Cell::S16 => (-32768.0, 32767.0, 2),
-    };
-    if map.scale == 0.0 {
-        return Err("the cells have no scale".into());
-    }
-    let raw = ((v - map.offset) / map.scale).round();
-    if raw < lo || raw > hi {
-        return Err(format!(
-            "out of range: {} to {}",
-            num(map.offset + lo * map.scale),
-            num(map.offset + hi * map.scale)
-        ));
-    }
-    let r = raw as i64;
-    Ok(if bytes == 1 {
-        vec![r as u8]
-    } else {
-        (r as u16).to_be_bytes().to_vec()
-    })
-}
-
 /// Lookups shown as the trail of where the firmware has been on a map.
 const TRAIL: usize = 64;
 /// Lookups listed as the latest.
@@ -1400,7 +1368,7 @@ fn editor(
                 if ui.button("Set").clicked() || enter {
                     let k = j * map.nx() + i;
                     match v.cell_text.trim().replace(',', ".").parse::<f32>() {
-                        Ok(x) => match encode(map, x) {
+                        Ok(x) => match map.encode(x) {
                             Ok(bytes) => {
                                 let mut writes = Vec::new();
                                 for &at in &places {

@@ -187,4 +187,34 @@ object Native {
 
     /** The debug view, read by [DebugData]; empty before one is published. */
     external fun debugView(): String
+
+    /** Sets cell ([i], [j]) of map [desc] to the value in [text] (flash, and its RAM copy if read from one): empty, or what is wrong. */
+    external fun setCell(desc: Int, i: Int, j: Int, text: String): String
+
+    /** Puts map [desc] back as loaded: empty, or what went wrong. */
+    external fun revertMap(desc: Int): String
+
+    /** Cells of map [desc] changed, or with -1 the maps changed. */
+    external fun edited(desc: Int): Int
+
+    /** The flash with the changes (its checksum not recomputed). */
+    external fun editedFlash(): ByteArray
+
+    /** Compares the maps with another flash from now on: empty, or why not. */
+    external fun compareWith(name: String, bytes: ByteArray): String
+
+    /** The file compared with, or empty. */
+    external fun compared(): String
+
+    /** Sets A/D input [channel] to [code] (0 to 1023). */
+    external fun adc(channel: Int, code: Int)
+
+    /** The 32 A/D codes a line each, then flat out (1/0), then the drive's time and length (tab) or empty. */
+    external fun inputs(): String
+
+    /** Runs flat out, or at the speed set. */
+    external fun flatOut(on: Boolean)
+
+    /** Puts a recorded drive (CSV, as the desktop window's --drive) on the inputs and runs: empty, or what is wrong. */
+    external fun drive(csv: String): String
 }

@@ -195,4 +195,20 @@
     <string name="debug_send">Enviar</string>
     <string name="debug_console_hint">p. ej. 0100, 010C, 03, 0902, ATSH7E0, 1A92</string>
     <string name="debug_no_console">Aún no se ha enviado nada.</string>
+    <string name="recorded_drive">Viaje grabado…</string>
+    <string name="drive_at">Viaje: %1$.1f s de %2$.1f s</string>
+    <string name="flat_out">A toda velocidad</string>
+    <string name="raw_adc">Códigos A/D en bruto</string>
+    <string name="raw_adc_hide">Ocultar los códigos A/D</string>
+    <string name="compare_with">Comparar con…</string>
+    <string name="compared_with">Comparando con %1$s: Δ marca las celdas que cambia; el filtro DIFF lista esos mapas.</string>
+    <string name="comparing_with">Comparando con %1$s.</string>
+    <string name="flash_saved">Guardado: %1$d bytes.</string>
+    <string name="edit_hint">Toca una celda (mapa de calor o tabla) para cambiarla en la centralita emulada.</string>
+    <string name="edit_cell_3d">X %1$s, Y %2$s:</string>
+    <string name="edit_cell_2d">X %1$s:</string>
+    <string name="edit_set">Poner</string>
+    <string name="edit_revert">Deshacer este mapa (%1$d celdas)</string>
+    <string name="edit_save">Guardar la flash como…</string>
+    <string name="edit_save_hint">Solo cambia el emulador. La flash guardada conserva su suma de comprobación antigua: para el emulador y para estudiar, no para una centralita.</string>
 </resources>

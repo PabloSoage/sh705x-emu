@@ -223,6 +223,37 @@ impl Map {
         })
     }
 
+    /// The bytes that store `v` in one of the cells, if it fits their format.
+    pub fn encode(&self, v: f32) -> Result<Vec<u8>, String> {
+        if !v.is_finite() {
+            return Err("not a number".into());
+        }
+        let (lo, hi, bytes) = match self.cell {
+            Cell::Float => return Ok(v.to_bits().to_be_bytes().to_vec()),
+            Cell::U8 => (0.0, 255.0, 1),
+            Cell::S8 => (-128.0, 127.0, 1),
+            Cell::U16 => (0.0, 65535.0, 2),
+            Cell::S16 => (-32768.0, 32767.0, 2),
+        };
+        if self.scale == 0.0 {
+            return Err("the cells have no scale".into());
+        }
+        let raw = ((v - self.offset) / self.scale).round();
+        if raw < lo || raw > hi {
+            return Err(format!(
+                "out of range: {} to {}",
+                short(self.offset + lo * self.scale),
+                short(self.offset + hi * self.scale)
+            ));
+        }
+        let r = raw as i64;
+        Ok(if bytes == 1 {
+            vec![r as u8]
+        } else {
+            (r as u16).to_be_bytes().to_vec()
+        })
+    }
+
     /// 2 for a curve, 3 for a map.
     pub fn dims(&self) -> u8 {
         if self.y.is_empty() { 2 } else { 3 }
@@ -673,6 +704,20 @@ impl MapTrace {
             }
             self.recent.push_back(c);
         }
+    }
+}
+
+/// A short number: few decimals for big values.
+fn short(v: f32) -> String {
+    let a = v.abs();
+    if a >= 1000.0 {
+        format!("{v:.0}")
+    } else if a >= 100.0 {
+        format!("{v:.1}")
+    } else if a >= 1.0 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.3}")
     }
 }
 

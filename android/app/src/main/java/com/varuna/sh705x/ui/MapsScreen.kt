@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -47,6 +49,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -98,7 +102,13 @@ private fun num(v: Double): String = when {
 }
 
 /** One row of the list. */
-private data class Row(val desc: Int, val dims: Int, val nx: Int, val ny: Int, val calls: Long, val last: Double, val name: String)
+private data class Row(
+    val desc: Int, val dims: Int, val nx: Int, val ny: Int, val calls: Long, val last: Double, val name: String,
+    /** Cells the compared flash changes: -1 without one. */
+    val diff: Int = -1,
+    /** Cells changed here. */
+    val edited: Int = 0,
+)
 
 private fun rows(text: String): List<Row> = text.lineSequence().mapNotNull { l ->
     val c = l.split('\t')
@@ -111,6 +121,8 @@ private fun rows(text: String): List<Row> = text.lineSequence().mapNotNull { l -
         c[4].toLongOrNull() ?: 0,
         c[5].toDoubleOrNull() ?: Double.NaN,
         c[6],
+        c.getOrNull(7)?.toIntOrNull() ?: -1,
+        c.getOrNull(8)?.toIntOrNull() ?: 0,
     )
 }.toList()
 
@@ -137,6 +149,11 @@ fun MapsScreen(open: Int? = null) {
     var profileText by remember { mutableStateOf<String?>(null) }
     var profiles by remember { mutableStateOf(emptyList<String>()) }
     var tapped by remember { mutableStateOf<String?>(null) }
+    // The cell chosen for editing: (i, j), and the value typed.
+    var cell by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var cellText by remember { mutableStateOf("") }
+    var editNote by remember { mutableStateOf<String?>(null) }
+    var compared by remember { mutableStateOf(Native.compared()) }
     var stopping by remember { mutableStateOf(false) }
     // While naming: the names part of the status it started from; the note goes when it changes.
     var namingFrom by remember { mutableStateOf<String?>(null) }
@@ -183,6 +200,23 @@ fun MapsScreen(open: Int? = null) {
             note = context.getString(R.string.profiles_read, profiles.size)
         }
     }
+    val saveFlash = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri != null) scope.launch {
+            val bytes = Native.editedFlash()
+            withContext(Dispatchers.IO) { context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } }
+            editNote = context.getString(R.string.flash_saved, bytes.size)
+        }
+    }
+    val pickCompare = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            val picked = read(context, uri)
+            val name = picked.name
+            val why = Native.compareWith(name, picked.bytes)
+            compared = Native.compared()
+            note = why.ifEmpty { context.getString(R.string.comparing_with, name) }
+            if (why.isEmpty()) filter = "DIFF"
+        }
+    }
     val pickLabels = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
             val n = Native.labelMaps(readText(context, uri))
@@ -199,7 +233,9 @@ fun MapsScreen(open: Int? = null) {
         }) { Text(stringResource(R.string.find_sensors)) }
         OutlinedButton(onClick = { pickProfile.launch(arrayOf("*/*")) }) { Text(stringResource(R.string.read_profile)) }
         OutlinedButton(onClick = { pickLabels.launch(arrayOf("*/*")) }) { Text(stringResource(R.string.read_labels)) }
+        OutlinedButton(onClick = { pickCompare.launch(arrayOf("*/*")) }) { Text(stringResource(R.string.compare_with)) }
     }
+    if (compared.isNotEmpty()) Text(stringResource(R.string.compared_with, compared), style = MaterialTheme.typography.bodySmall)
     if (profiles.isNotEmpty()) {
         Text(stringResource(R.string.name_from), style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -261,12 +297,24 @@ fun MapsScreen(open: Int? = null) {
             }) { Text(stringResource(if (stopping) R.string.stop_cancel else R.string.stop_at_lookup)) }
         }
         when {
-            mode == Mode.TABLE -> Table(m)
+            mode == Mode.TABLE -> Table(m, cell) { i, j -> cell = i to j; cellText = num(m.z(i, j)); editNote = null }
             m.dims == 2 -> Curve(m)
             mode == Mode.SURFACE -> Surface(m)
-            else -> HeatMap(m) { tapped = it }
+            else -> HeatMap(m) { text, i, j ->
+                tapped = text
+                cell = i to j
+                cellText = num(m.z(i, j))
+                editNote = null
+            }
         }
         tapped?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        Editor(
+            sel, m, cell, cellText, { cellText = it },
+            onSet = { (i, j) -> editNote = Native.setCell(sel, i, j, cellText).ifEmpty { null } },
+            onRevert = { editNote = Native.revertMap(sel).ifEmpty { null } },
+            onSave = { saveFlash.launch("flash-edited.bin") },
+        )
+        editNote?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     }
 
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -283,7 +331,14 @@ fun MapsScreen(open: Int? = null) {
     list.take(ROWS).forEach { r ->
         val size = if (r.dims == 3) "${r.nx}×${r.ny}" else "${r.nx}"
         Text(
-            "%06X %6s %7d → %s  %s".format(r.desc, size, r.calls, num(r.last), r.name),
+            "%06X %6s %7d → %s %s %s".format(
+                r.desc, size, r.calls, num(r.last),
+                listOfNotNull(
+                    if (r.diff > 0) "Δ${r.diff}" else null,
+                    if (r.edited > 0) "✎${r.edited}" else null,
+                ).joinToString(" "),
+                r.name,
+            ),
             fontFamily = FontFamily.Monospace,
             fontSize = 12.sp,
             modifier = Modifier
@@ -293,6 +348,8 @@ fun MapsScreen(open: Int? = null) {
                     selected = r.desc
                     follow = false
                     tapped = null
+                    cell = null
+                    editNote = null
                 }
                 .padding(vertical = 3.dp),
         )
@@ -301,7 +358,7 @@ fun MapsScreen(open: Int? = null) {
 
 /** The cells coloured by value, where the firmware is and has been; a tap shows a cell. */
 @Composable
-private fun HeatMap(m: MapData, onCell: (String) -> Unit) {
+private fun HeatMap(m: MapData, onCell: (String, Int, Int) -> Unit) {
     val (lo, hi) = m.span()
     Canvas(
         Modifier
@@ -314,6 +371,8 @@ private fun HeatMap(m: MapData, onCell: (String) -> Unit) {
                     onCell(
                         if (m.dims == 3) "X ${num(m.x(i))} · Y ${num(m.y(j))}: ${num(m.z(i, j))}"
                         else "X ${num(m.x(i))}: ${num(m.z(i, j))}",
+                        i,
+                        j,
                     )
                 }
             },
@@ -454,7 +513,7 @@ private fun Surface(m: MapData) {
 
 /** The numbers, with the cells the last lookup interpolated between marked. */
 @Composable
-private fun Table(m: MapData) {
+private fun Table(m: MapData, chosen: Pair<Int, Int>? = null, onCell: (Int, Int) -> Unit = { _, _ -> }) {
     fun near(n: Int, at: (Int) -> Double, v: Double): Pair<Int, Int> {
         val p = MapData.position(n, at, v)
         val i = p.toInt()
@@ -473,15 +532,71 @@ private fun Table(m: MapData) {
                 Text(if (m.dims == 3) num(m.y(j)) else "Z", style = mono.copy(color = Color.Gray), modifier = Modifier.padding(4.dp))
                 for (i in 0 until m.nx) {
                     val used = m.lastX.isFinite() && (i == i0 || i == i1) && (j == j0 || j == j1)
+                    val picked = chosen == (i to j)
                     Text(
                         num(m.z(i, j)),
                         style = mono,
                         modifier = Modifier
-                            .background(if (used) Color(0xFF5A5014) else Color.Transparent)
+                            .background(
+                                when {
+                                    picked -> Color(0xFF1E5A8C)
+                                    used -> Color(0xFF5A5014)
+                                    else -> Color.Transparent
+                                },
+                            )
+                            .clickable { onCell(i, j) }
                             .padding(4.dp),
                     )
                 }
             }
         }
+    }
+}
+
+/**
+ * Changing a cell of the map in the emulated ECU, as the desktop window's editor: its flash
+ * image and, when the firmware reads the map from RAM, that copy too.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Editor(
+    desc: Int,
+    m: MapData,
+    cell: Pair<Int, Int>?,
+    text: String,
+    onText: (String) -> Unit,
+    onSet: (Pair<Int, Int>) -> Unit,
+    onRevert: () -> Unit,
+    onSave: () -> Unit,
+) {
+    val edited = Native.edited(desc)
+    val anyEdited = Native.edited(-1) > 0
+    if (cell == null) {
+        Text(stringResource(R.string.edit_hint), style = MaterialTheme.typography.bodySmall)
+    } else {
+        val (i, j) = cell
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                if (m.dims == 3) stringResource(R.string.edit_cell_3d, num(m.x(i)), num(m.y(j)))
+                else stringResource(R.string.edit_cell_2d, num(m.x(i))),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            OutlinedTextField(
+                value = text,
+                onValueChange = onText,
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { onSet(cell) }),
+                modifier = Modifier.weight(1f),
+            )
+            Button(onClick = { onSet(cell) }) { Text(stringResource(R.string.edit_set)) }
+        }
+    }
+    if (edited > 0 || anyEdited) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (edited > 0) OutlinedButton(onClick = onRevert) { Text(stringResource(R.string.edit_revert, edited)) }
+            if (anyEdited) OutlinedButton(onClick = onSave) { Text(stringResource(R.string.edit_save)) }
+        }
+        Text(stringResource(R.string.edit_save_hint), style = MaterialTheme.typography.bodySmall)
     }
 }

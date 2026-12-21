@@ -14,7 +14,7 @@ pub const MAP_HEADER: usize = 8;
 
 impl Live {
     /// Runs `f` on the maps being traced, if they are.
-    fn with_maps<T>(&self, f: impl FnOnce(&MapTrace) -> T) -> Option<T> {
+    pub(crate) fn with_maps<T>(&self, f: impl FnOnce(&MapTrace) -> T) -> Option<T> {
         let slot = lock(&self.maps).clone()?;
         let t = lock(&slot);
         Some(f(&t))
@@ -39,10 +39,13 @@ impl Live {
     }
 
     /// The maps read, the latest first, those `filter` matches (part of the descriptor in
-    /// hex, of the name, or 2D / 3D): one per line, `desc dims nx ny calls last name`,
-    /// tab-separated.
+    /// hex, of the name, 2D / 3D, or DIFF for the maps the compared flash changes): one
+    /// per line, `desc dims nx ny calls last name diff edited`, tab-separated; `diff` is
+    /// the cells the compared flash changes (-1 without one), `edited` the cells changed
+    /// here.
     pub fn map_list(&self, filter: &str) -> String {
         let f = filter.trim().to_uppercase();
+        let edits = lock(&self.edits);
         self.with_maps(|t| {
             let mut rows: Vec<_> = t
                 .seen
@@ -51,20 +54,24 @@ impl Live {
                     let map = s.map.as_ref()?;
                     let dims = if map.dims() == 3 { "3D" } else { "2D" };
                     let title = t.title(d).unwrap_or_default();
+                    let diff = edits.differences(d, map);
+                    let edited = edits.edited.get(&d).map_or(0, |c| c.len());
                     let hit = f.is_empty()
                         || format!("{d:06X}").contains(&f)
                         || dims == f
+                        || (f == "DIFF" && diff.is_some_and(|n| n > 0))
                         || title.to_uppercase().contains(&f);
                     hit.then(|| {
                         (
                             s.at,
                             format!(
-                                "{d:06X}\t{}\t{}\t{}\t{}\t{}\t{title}",
+                                "{d:06X}\t{}\t{}\t{}\t{}\t{}\t{title}\t{}\t{edited}",
                                 map.dims(),
                                 map.nx(),
                                 map.ny(),
                                 s.calls,
-                                s.last.2
+                                s.last.2,
+                                diff.map_or(-1, |n| n as i64),
                             ),
                         )
                     })

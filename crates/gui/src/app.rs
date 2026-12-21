@@ -1122,7 +1122,7 @@ mod tests {
         let map = map.expect("the boost target reads as a map");
         let mut writes = Vec::new();
         for (k, z) in map.z.iter().enumerate() {
-            let bytes = crate::mapview::encode(&map, z * 1.1).expect("fits");
+            let bytes = map.encode(z * 1.1).expect("fits");
             let at = map.z_at + k as u32 * map.cell.bytes();
             writes.extend(
                 bytes
@@ -1347,7 +1347,7 @@ mod tests {
     fn scaled(map: &session::maps::Map, cells: &[usize], f: f32) -> Vec<(u32, u8)> {
         let mut writes = Vec::new();
         for &k in cells {
-            let bytes = crate::mapview::encode(map, map.z[k] * f).expect("fits");
+            let bytes = map.encode(map.z[k] * f).expect("fits");
             let at = map.z_at + k as u32 * map.cell.bytes();
             writes.extend(
                 bytes

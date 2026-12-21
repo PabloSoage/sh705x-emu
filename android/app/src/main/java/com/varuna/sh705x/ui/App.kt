@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
@@ -47,7 +48,9 @@ import com.varuna.sh705x.update.AppUpdate
 import com.varuna.sh705x.update.UpdateDialog
 import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.varuna.sh705x.Frame
@@ -105,7 +108,8 @@ private suspend fun copyLibrary(context: Context, uri: Uri): PickedLibrary = wit
     PickedLibrary(name, file.length(), file.absolutePath)
 }
 
-private suspend fun read(context: Context, uri: Uri): Picked = withContext(Dispatchers.IO) {
+/** A picked file: its display name and bytes. */
+internal suspend fun read(context: Context, uri: Uri): Picked = withContext(Dispatchers.IO) {
     val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
         ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
         ?: uri.lastPathSegment.orEmpty()
@@ -298,6 +302,27 @@ private fun Load(
 @Composable
 private fun Engine(frame: Frame, window: Int, onWindow: (Int) -> Unit, onOff: () -> Unit) {
     var rpm by remember { mutableFloatStateOf(750f) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    // The A/D codes, flat out, and where a recorded drive is (Native.inputs).
+    var inputs by remember { mutableStateOf(emptyList<String>()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            inputs = Native.inputs().split('\n')
+            delay(300)
+        }
+    }
+    val flatOut = inputs.getOrNull(32) == "1"
+    val drive = inputs.getOrNull(33).orEmpty().split('\t').mapNotNull { it.toDoubleOrNull() }
+    var driveNote by remember { mutableStateOf<String?>(null) }
+    val pickDrive = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            val csv = withContext(Dispatchers.IO) {
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes().decodeToString() }.orEmpty()
+            }
+            driveNote = Native.drive(csv).ifEmpty { null }
+        }
+    }
     var pedal by remember { mutableFloatStateOf(0f) }
     val names = stringArrayResource(R.array.trace_names).toList()
     val units = remember { Native.traces().lines().map { it.substringAfter('\t') } }
@@ -334,8 +359,13 @@ private fun Engine(frame: Frame, window: Int, onWindow: (Int) -> Unit, onOff: ()
             Native.run(true)
             rpm = 750f
         }) { Text(stringResource(R.string.idle_on_torque)) }
+        OutlinedButton(onClick = { pickDrive.launch(arrayOf("*/*")) }) { Text(stringResource(R.string.recorded_drive)) }
         OutlinedButton(onClick = onOff) { Text(stringResource(R.string.power_off)) }
     }
+    if (drive.size == 2) {
+        Text(stringResource(R.string.drive_at, drive[0], drive[1]), style = MaterialTheme.typography.bodySmall)
+    }
+    driveNote?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
 
     Text(stringResource(R.string.speed), style = MaterialTheme.typography.labelLarge)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -346,6 +376,11 @@ private fun Engine(frame: Frame, window: Int, onWindow: (Int) -> Unit, onOff: ()
                 label = { Text(if (s == 1.0) stringResource(R.string.real_time) else "×$s") },
             )
         }
+        FilterChip(
+            selected = flatOut,
+            onClick = { Native.flatOut(!flatOut) },
+            label = { Text(stringResource(R.string.flat_out)) },
+        )
     }
 
     // The engine, or the maps it reads (traced only while shown: about 6 % slower).
@@ -480,6 +515,24 @@ private fun Engine(frame: Frame, window: Int, onWindow: (Int) -> Unit, onOff: ()
         ),
     )
     Text(stringResource(R.string.no_injection), style = MaterialTheme.typography.bodySmall)
+
+    // Every A/D input as a raw code, as the desktop window's "Raw A/D codes".
+    var raw by remember { mutableStateOf(false) }
+    OutlinedButton(onClick = { raw = !raw }) { Text(stringResource(if (raw) R.string.raw_adc_hide else R.string.raw_adc)) }
+    if (raw) {
+        for (k in 0 until 32) {
+            val code = inputs.getOrNull(k)?.toIntOrNull() ?: 0
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("AN%-2d %4d".format(k, code), fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.width(88.dp))
+                Slider(
+                    value = code.toFloat(),
+                    onValueChange = { Native.adc(k, it.toInt()) },
+                    valueRange = 0f..1023f,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
     Spacer(Modifier.height(24.dp))
 }
 

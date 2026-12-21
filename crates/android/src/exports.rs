@@ -901,3 +901,174 @@ pub extern "system" fn Java_com_varuna_sh705x_Native_debugView<'l>(
             .unwrap_or_default())
     })
 }
+
+/// [`Live::set_cell`]: map `desc`'s cell (`i`, `j`) to the value in `text`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_setCell<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    desc: jint,
+    i: jint,
+    j: jint,
+    text: JString<'l>,
+) -> jstring {
+    string(&mut env, |env| {
+        let t = text.try_to_string(env)?;
+        Ok(lock(&LIVE).as_ref().map_or("not powered on".into(), |l| {
+            l.set_cell(desc as u32, i.max(0) as usize, j.max(0) as usize, &t)
+        }))
+    })
+}
+
+/// [`Live::revert_map`].
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_revertMap<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    desc: jint,
+) -> jstring {
+    string(&mut env, |_| {
+        Ok(lock(&LIVE)
+            .as_ref()
+            .map_or("not powered on".into(), |l| l.revert_map(desc as u32)))
+    })
+}
+
+/// [`Live::cells_edited`] of map `desc`, or with `desc` -1 [`Live::maps_edited`].
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_edited<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    desc: jint,
+) -> jint {
+    env.with_env(|_| -> jni::errors::Result<jint> {
+        Ok(lock(&LIVE).as_ref().map_or(0, |l| {
+            if desc < 0 {
+                l.maps_edited()
+            } else {
+                l.cells_edited(desc as u32)
+            }
+        }) as jint)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// [`Live::edited_flash`]; empty if nothing runs.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_editedFlash<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+) -> JByteArray<'l> {
+    env.with_env(|env| -> jni::errors::Result<JByteArray<'l>> {
+        let f = lock(&LIVE)
+            .as_ref()
+            .map(Live::edited_flash)
+            .unwrap_or_default();
+        env.byte_array_from_slice(&f)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// [`Live::compare_with`] the flash `bytes` read from `name`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_compareWith<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    name: JString<'l>,
+    bytes: JByteArray<'l>,
+) -> jstring {
+    string(&mut env, |env| {
+        let n = name.try_to_string(env)?;
+        let b = env.convert_byte_array(&bytes)?;
+        Ok(lock(&LIVE)
+            .as_ref()
+            .map_or("not powered on".into(), |l| l.compare_with(&n, b)))
+    })
+}
+
+/// [`Live::compared`].
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_compared<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+) -> jstring {
+    string(&mut env, |_| {
+        Ok(lock(&LIVE).as_ref().map(Live::compared).unwrap_or_default())
+    })
+}
+
+/// Sets A/D input `channel` to `code` (0 to 1023).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_adc<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    channel: jint,
+    code: jint,
+) {
+    unit(&mut env, |_| {
+        if (0..32).contains(&channel) {
+            send(Order::Adc(channel as usize, code.clamp(0, 1023) as u16));
+        }
+        Ok(())
+    })
+}
+
+/// The 32 A/D codes, a line each; then a line with flat out (1/0), and one with the
+/// drive's time and length in seconds (empty without a drive).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_inputs<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+) -> jstring {
+    string(&mut env, |_| {
+        Ok(lock(&LIVE)
+            .as_ref()
+            .map(|l| {
+                let s = l.status();
+                let mut out: Vec<String> = s.adc.iter().map(u16::to_string).collect();
+                out.push(u8::from(s.flat_out).to_string());
+                // Past its end the drive holds its last moment.
+                out.push(
+                    s.drive
+                        .map_or(String::new(), |(t, n)| format!("{:.1}\t{n:.1}", t.min(n))),
+                );
+                out.join("\n")
+            })
+            .unwrap_or_default())
+    })
+}
+
+/// Runs flat out, or follows the wall clock at the speed set.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_flatOut<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    on: jboolean,
+) {
+    unit(&mut env, |_| {
+        send(Order::FlatOut(on));
+        Ok(())
+    })
+}
+
+/// Puts the recorded drive in `csv` (as `sh705x-gui --drive` reads it) on the inputs and
+/// runs: an empty string, or what is wrong with it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_drive<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    csv: JString<'l>,
+) -> jstring {
+    string(&mut env, |env| {
+        let text = csv.try_to_string(env)?;
+        Ok(match session::drive::Drive::read(&text) {
+            Ok(d) => {
+                // The plants hold the drive's engine speed (Session::start_drive).
+                send(Order::Drive(d));
+                send(Order::Run(true));
+                String::new()
+            }
+            Err(e) => e,
+        })
+    })
+}

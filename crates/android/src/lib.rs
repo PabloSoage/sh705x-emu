@@ -5,6 +5,7 @@
 //! `com.varuna.sh705x.Native`.
 
 mod debug;
+mod edit;
 mod exports;
 mod faults;
 mod maps;
@@ -77,6 +78,15 @@ pub enum Order {
     Elm(String),
     /// The debug tab is open (log the bus, publish the view) or closed.
     Debug(bool),
+    /// Write these bytes, each in the flash or the RAM where its address is: a changed
+    /// map cell, never the car.
+    Poke(Vec<(u32, u8)>),
+    /// Set an A/D input: channel, 10-bit code.
+    Adc(usize, u16),
+    /// Run flat out (true) or follow the wall clock at the speed set.
+    FlatOut(bool),
+    /// Put a recorded drive on the inputs.
+    Drive(session::drive::Drive),
     /// End the thread.
     Quit,
 }
@@ -112,6 +122,12 @@ pub struct Status {
     /// The firmware runs natively: `None` without a library, false while something has
     /// to see every instruction (see [`sh7059::Machine::native`]).
     pub native: Option<bool>,
+    /// The A/D inputs, 10-bit codes.
+    pub adc: [u16; 32],
+    /// Running flat out rather than at the speed set.
+    pub flat_out: bool,
+    /// Where the recorded drive is, if there is one: seconds into it, and its length.
+    pub drive: Option<(f64, f64)>,
 }
 
 /// Numbers before the columns in a [`Live::frame`].
@@ -128,6 +144,7 @@ pub struct Live {
     osc: OscSlot,
     plugins: PluginSlot,
     debug: DebugSlot,
+    edits: Mutex<edit::Edits>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -182,6 +199,7 @@ impl Live {
             osc,
             plugins,
             debug,
+            edits: Mutex::new(edit::Edits::new(flash)),
             thread: Some(thread),
         })
     }
@@ -298,6 +316,7 @@ fn run(
     debug_view: DebugSlot,
 ) {
     let mut dbg = debug::Debugger::default();
+    let mut flat_out = false;
     let mut running = false;
     let mut speed = 1.0f64;
     let mut stop: Option<Stop> = None;
@@ -390,6 +409,30 @@ fn run(
                     dbg.console.line(&mut ecu, &mut dbg.can, &line);
                     (pace_cycle, pace_wall) = (ecu.m.cpu.cycles, Instant::now());
                 }
+                Order::Poke(bytes) => {
+                    for &(a, v) in &bytes {
+                        if !ecu.m.chip.poke_rom(a, v) {
+                            ecu.m.chip.poke_ram(a, v);
+                        }
+                    }
+                    if let Some(t) = &ecu.maps {
+                        let written: Vec<u32> = bytes.iter().map(|b| b.0).collect();
+                        lock(t).reread(&ecu.m.chip, &written);
+                    }
+                }
+                Order::Adc(c, v) => {
+                    if let Some(x) = ecu.m.chip.adc.input.get_mut(c) {
+                        *x = v.min(1023);
+                    }
+                }
+                Order::FlatOut(f) => {
+                    flat_out = f;
+                    (pace_cycle, pace_wall) = (ecu.m.cpu.cycles, Instant::now());
+                }
+                Order::Drive(d) => {
+                    ecu.preset(true);
+                    ecu.start_drive(d);
+                }
                 Order::Debug(on) => {
                     dbg.on = on;
                     if !on {
@@ -402,13 +445,18 @@ fn run(
         }
         if running {
             let wall_us = pace_wall.elapsed().as_micros() as f64;
-            let ahead =
-                (ecu.m.cpu.cycles - pace_cycle) as f64 > wall_us * CYCLES_PER_US as f64 * speed;
+            let ahead = !flat_out
+                && (ecu.m.cpu.cycles - pace_cycle) as f64 > wall_us * CYCLES_PER_US as f64 * speed;
             if ahead {
                 std::thread::sleep(Duration::from_micros(500));
             } else {
                 // Slowed down, in smaller slices, so the teeth come one by one.
-                let s = ecu.run((40_000.0 * speed).max(200.0) as u64);
+                let slice = if flat_out {
+                    40_000
+                } else {
+                    (40_000.0 * speed).max(200.0) as u64
+                };
+                let s = ecu.run(slice);
                 if s != Stop::Count {
                     running = false;
                     stop = Some(s);
@@ -444,6 +492,9 @@ fn run(
                 },
                 stop: stop.filter(|s| *s != Stop::Count).map(|s| format!("{s:?}")),
                 native: m.native(),
+                adc: m.chip.adc.input,
+                flat_out,
+                drive: ecu.drive().map(|d| (d.t, d.seconds)),
             };
             lock(&plugins).0 = ecu.plugins.status();
             if dbg.on {
@@ -544,6 +595,66 @@ mod tests {
         // Closed, nothing is published.
         live.send(Order::Debug(false));
         wait_debug(&live, str::is_empty);
+    }
+
+    /// On the Astra's flash: a cell changed reads back in the trace and the saved flash,
+    /// a revert puts it back, and a compared flash with that cell changed lists the map
+    /// under DIFF.
+    #[test]
+    fn a_map_cell_is_changed_put_back_and_compared() {
+        let Some(img) = flash() else {
+            eprintln!("SKIPPED (needs a local dump) {}:{}", file!(), line!());
+            return;
+        };
+        let live = Live::open(&img, None, None).unwrap();
+        live.send(Order::TraceMaps(true));
+        live.send(Order::Preset(true));
+        live.send(Order::Run(true));
+        wait_for(&live, |s| s.us > 1e6);
+        // A map stored in the flash with byte or word cells, as the firmware read it.
+        let (desc, map) = live
+            .with_maps(|t| {
+                t.seen.iter().find_map(|(&d, s)| {
+                    let m = s.map.clone()?;
+                    ((m.z_at as usize) < img.len() && m.cell != session::maps::Cell::Float)
+                        .then_some((d, m))
+                })
+            })
+            .flatten()
+            .expect("a stored integer map was read");
+        let old = map.z[0];
+        let new = old + map.scale;
+        assert_eq!(live.set_cell(desc, 0, 0, &format!("{new}")), "");
+        assert_eq!(live.cells_edited(desc), 1);
+        let edited = live.edited_flash();
+        assert_ne!(edited, img, "the saved flash carries the change");
+        let at = map.z_at as usize;
+        let w = map.cell.bytes() as usize;
+        assert_eq!(edited[at..at + w], map.encode(new).unwrap()[..]);
+        // The running ECU reads it: the trace rereads the cell.
+        let t = Instant::now();
+        while live
+            .with_maps(|t| t.seen[&desc].map.as_ref().map(|m| m.z[0]))
+            .flatten()
+            != Some(new)
+        {
+            assert!(t.elapsed() < Duration::from_secs(20), "not reread");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            live.map_list(&format!("{desc:06X}")).ends_with("\t-1\t1"),
+            "no compared flash, one cell edited"
+        );
+        assert_eq!(live.revert_map(desc), "");
+        assert_eq!(live.edited_flash(), img);
+        assert_eq!(live.maps_edited(), 0);
+        // Another flash with that cell changed: the map is listed under DIFF.
+        assert!(live.compare_with("short.bin", vec![0; 4]).contains("bytes"));
+        assert_eq!(live.compare_with("other.bin", edited), "");
+        assert_eq!(live.compared(), "other.bin");
+        let diff = live.map_list("DIFF");
+        assert!(diff.starts_with(&format!("{desc:06X}")), "{diff}");
+        assert!(diff.lines().next().unwrap().ends_with("\t1\t0"), "{diff}");
     }
 
     #[test]
