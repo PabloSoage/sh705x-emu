@@ -1,14 +1,14 @@
 //! The emulation thread: it owns the machine, takes orders from the interface over a
 //! channel, and publishes a snapshot about every 30 ms (ADR-0004).
 
-use bridge::elm::Elm327;
-use bridge::link::{CYCLES_PER_US, VirtualLink};
+use bridge::link::CYCLES_PER_US;
 use engine::plants::State;
 use session::Session;
+pub use session::debug::{CanEvent, Origin};
+use session::debug::{CanLog, Console};
 use session::scope::Scope;
 pub use session::{Engine, PlantMode};
 use sh2e::Cpu;
-use sh7059::hcan::Frame;
 use sh7059::{Machine, Stop};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -86,28 +86,6 @@ pub enum Cmd {
     Quit,
 }
 
-/// Who put a frame on the bus.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Origin {
-    /// The ECU.
-    Ecu,
-    /// The diagnostic tool (the ELM327 console).
-    Tool,
-    /// Another node of the simulated car (the ABS).
-    Node,
-}
-
-/// One CAN frame seen on HCAN0: when, who sent it, what.
-#[derive(Clone, Copy, Debug)]
-pub struct CanEvent {
-    /// Emulated time, µs.
-    pub us: u64,
-    /// Who put it on the bus.
-    pub from: Origin,
-    /// The frame.
-    pub frame: Frame,
-}
-
 /// What the interface shows, as of the last publication.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -183,10 +161,11 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
     let mut slow_at: Option<(u64, f64)> = None;
     let mut stop = None;
     let mut mem_addr = sh7059::RAM_BASE;
-    let mut can: VecDeque<CanEvent> = VecDeque::new();
-    let mut console: Vec<String> = Vec::new();
-    let mut elm = Elm327::new();
-    elm.echo = false;
+    let mut can = CanLog {
+        kept: CAN_KEPT,
+        ..CanLog::default()
+    };
+    let mut console = Console::default();
     // Pacing: the cycle and wall-clock instant real time is measured from.
     let (mut pace_cycle, mut pace_wall) = (ecu.m.cpu.cycles, Instant::now());
     // Real-time factor over the last second.
@@ -291,23 +270,8 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
                     stop = ecu.next_tooth();
                 }
                 Cmd::Elm(line) => {
-                    let us = ecu.m.cpu.cycles / CYCLES_PER_US;
-                    let answer = {
-                        let mut link = LoggingLink {
-                            inner: VirtualLink::new(&mut ecu.m, 0),
-                            can: &mut can,
-                        };
-                        elm.line(&line, &mut link)
-                    };
-                    console.push(format!("[{:.3} s] > {line}", us as f64 / 1e6));
-                    for l in answer.trim_end_matches('>').split('\r') {
-                        if !l.trim().is_empty() {
-                            console.push(format!("    {}", l.trim_end()));
-                        }
-                    }
+                    console.line(&mut ecu, &mut can, &line);
                     (pace_cycle, pace_wall) = (ecu.m.cpu.cycles, Instant::now());
-                    // The plants did not follow the exchange: pick up from here.
-                    ecu.resync();
                 }
                 Cmd::Quit => return,
             }
@@ -344,24 +308,8 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
             }
         }
         // CAN frames the ECU and the other nodes sent, in time order.
+        can.collect(&mut ecu.m);
         let m = &mut ecu.m;
-        let mut bus: Vec<(u64, Origin, Frame)> = m.chip.hcan.ch[0]
-            .outbox
-            .drain(..)
-            .map(|(t, f)| (t, Origin::Ecu, f))
-            .chain(m.chip.heard.drain(..).map(|(t, f)| (t, Origin::Node, f)))
-            .collect();
-        bus.sort_by_key(|e| e.0);
-        for (t, from, frame) in bus {
-            can.push_back(CanEvent {
-                us: t / CYCLES_PER_US,
-                from,
-                frame,
-            });
-        }
-        while can.len() > CAN_KEPT {
-            can.pop_front();
-        }
         if rt_wall.elapsed() >= Duration::from_secs(1) {
             let w = rt_wall.elapsed().as_secs_f64();
             rt_factor = (m.cpu.cycles - rt_cycle) as f64 / (CYCLES_PER_US as f64 * 1e6) / w;
@@ -370,20 +318,13 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
         ecu.sample(&mut scope.lock().expect("scope lock"), !running);
         if published.elapsed() >= Duration::from_millis(30) {
             let m = &ecu.m;
-            let mut interrupts: Vec<(usize, u64)> = m
-                .interrupts
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| **n > 0)
-                .map(|(v, n)| (v, *n))
-                .collect();
-            interrupts.sort_by_key(|&(v, _)| v);
+            let interrupts = session::debug::interrupts(m);
             let snap = Snapshot {
                 cpu: m.cpu.clone(),
                 running,
                 stop,
                 interrupts,
-                can: can.clone(),
+                can: can.events.clone(),
                 mem_addr,
                 mem: (0..MEM_WINDOW)
                     .map(|k| m.chip.peek(mem_addr.wrapping_add(k)))
@@ -395,7 +336,7 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
                 speed,
                 crank_angle: m.chip.crank_angle(m.cpu.cycles),
                 next_edge: m.chip.next_edge(),
-                console: console.clone(),
+                console: console.lines.clone(),
                 sci: std::array::from_fn(|k| {
                     let c = &m.chip.sci.ch[k];
                     (c.sent.len(), c.received.len())
@@ -415,39 +356,6 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
             *shared.lock().expect("snapshot lock") = snap;
             published = Instant::now();
         }
-    }
-}
-
-/// A virtual-time link that also records the frames for the CAN view.
-struct LoggingLink<'a, 'b> {
-    inner: VirtualLink<'a>,
-    can: &'b mut VecDeque<CanEvent>,
-}
-
-impl bridge::link::CanLink for LoggingLink<'_, '_> {
-    fn send(&mut self, frame: Frame) {
-        let us = self.inner.now_us();
-        self.can.push_back(CanEvent {
-            us,
-            from: Origin::Tool,
-            frame,
-        });
-        self.inner.send(frame);
-    }
-
-    fn recv(&mut self, timeout_us: u64) -> Option<Frame> {
-        let f = self.inner.recv(timeout_us)?;
-        let us = self.inner.now_us();
-        self.can.push_back(CanEvent {
-            us,
-            from: Origin::Ecu,
-            frame: f,
-        });
-        Some(f)
-    }
-
-    fn now_us(&self) -> u64 {
-        self.inner.now_us()
     }
 }
 

@@ -700,23 +700,7 @@ impl App {
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
                                 for e in &s.can {
-                                    let f = &e.frame;
-                                    let data: Vec<String> = f.data[..f.dlc.min(8) as usize]
-                                        .iter()
-                                        .map(|b| format!("{b:02X}"))
-                                        .collect();
-                                    let text = format!(
-                                        "{:>12.3} ms  {}  {:03X}  [{}]  {}",
-                                        e.us as f64 / 1000.0,
-                                        match e.from {
-                                            Origin::Ecu => "ECU  →",
-                                            Origin::Tool => "tool →",
-                                            Origin::Node => "node →",
-                                        },
-                                        f.id,
-                                        f.dlc,
-                                        data.join(" ")
-                                    );
+                                    let text = e.text();
                                     let color = match e.from {
                                         Origin::Ecu => Color32::LIGHT_GRAY,
                                         Origin::Tool => Color32::LIGHT_BLUE,

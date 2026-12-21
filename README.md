@@ -161,6 +161,7 @@ second, which makes it a reference oracle rather than an emulator.
 | `crates/aot` | The firmware compiled ahead of time to C and built by clang into a shared library that `Machine::run` calls; the one crate with `unsafe` (FFI) |
 | `crates/sh705x` | Command-line front end |
 | `crates/session` | The ECU as an interactive front end drives it: wired into its car, the plants around it, run a slice, a tooth or an edge at a time, the history the engine view draws, and the maps it reads (traced, decoded, their call sites read, their inputs named) |
+| `crates/mcp` | `sh705x-mcp`: an MCP server on stdio, so agents power on, run, step, inspect and diagnose the emulated ECU with tools |
 | `crates/gui` | `sh705x-gui`: a load screen for the images, then registers, code with breakpoints, memory, CAN, interrupts, the engine (speed, sensors in physical units, and the plants) and an ELM327 console, live (egui) |
 | `crates/plugins` | Plugins: WebAssembly modules in a sandbox, on the ECU's bus and in its memory; installed from a file or from a source with its own token |
 | `plugins/` | Writing plugins: the Rust SDK (`sh705x-plugin`), an example, and the guide |
@@ -177,9 +178,9 @@ second, which makes it a reference oracle rather than an emulator.
 
 Each [release](https://github.com/PabloSoage/sh705x-emu/releases) carries:
 
-- `sh705x-<version>-windows-x86_64.zip`: `sh705x-gui.exe`, the window, and `sh705x.exe`,
-  the command line. Both carry their C runtime, so they run on any 64-bit Windows with
-  nothing else installed.
+- `sh705x-<version>-windows-x86_64.zip`: `sh705x-gui.exe`, the window, `sh705x.exe`, the
+  command line, and `sh705x-mcp.exe`, the MCP server for agents. They carry their C
+  runtime, so they run on any 64-bit Windows with nothing else installed.
 - the Android app, one APK per ABI: `arm64-v8a` for phones, `x86_64` for the Android
   emulator and x86 devices.
 - `sh705x_j2534_x86.dll` and `sh705x_j2534_x64.dll` with `register.ps1`: the J2534
@@ -424,6 +425,26 @@ has not been tried.
 *The DPF sensor at the top of its range and the codes read (P2455 pending, further down).
 P0101's test reads two maps, each a link to the map; it has failed 115 times and none
 counted, because its condition 1 (1500 to 4000 rpm among others) is not met at idle.*
+
+### For agents: an MCP server
+
+`sh705x-mcp` (`crates/mcp`) serves the emulated ECU over the
+[Model Context Protocol](https://modelcontextprotocol.io) on stdio, so that an agent drives
+it with tools instead of parsing a command line. Register it with the client, e.g.
+
+```sh
+claude mcp add sh705x -- /path/to/sh705x-mcp
+```
+
+and the agent can `open` a flash (with its EEPROM, a native library from `aot-compile`, the
+other nodes on the bus and periodic frames like `--can`), `run` it in ECU time or `step`
+it, set `breakpoints` and `watch` points and read their hits, see the `registers`,
+`disassemble`, `read_memory` and `write_memory`, move the engine and its `sensors`
+(`set_engine`, `set_plants`), talk to the ECU as an ELM327 would (`elm`), `read_dtcs`, look
+at the `can_log` and the `interrupts`, and `trace_maps` to list the `maps` the firmware
+reads. Nothing runs between calls, so the same calls give the same answers. On the Astra's
+flash and EEPROM, five seconds of idle on the firmware's torque take 1.2 s; `010C` answers
+`41 0C 0B B8` (750 rpm) and the maps trace sees 590 maps in 100 ms [MED].
 
 ### Plugins
 

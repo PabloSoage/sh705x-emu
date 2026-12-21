@@ -1354,6 +1354,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
+name = "mcp"
+version = "0.4.3"
+dependencies = [
+ "aot",
+ "board",
+ "bridge",
+ "engine",
+ "serde_json",
+ "session",
+ "sh2e",
+ "sh7059",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -23,11 +23,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --release -p gui -p sh705x
+        run: cargo build --release -p gui -p sh705x -p mcp
       - name: Check they need no Visual C++ runtime
         shell: pwsh
         run: |
-          foreach ($exe in 'target/release/sh705x-gui.exe', 'target/release/sh705x.exe') {
+          foreach ($exe in 'target/release/sh705x-gui.exe', 'target/release/sh705x.exe', 'target/release/sh705x-mcp.exe') {
             if (Select-String -Path $exe -Pattern 'VCRUNTIME140.dll' -SimpleMatch -Quiet) {
               throw "$exe imports VCRUNTIME140.dll: the C runtime is not linked in"
             }
@@ -37,7 +37,7 @@ jobs:
         run: |
           $name = "sh705x-${{ github.ref_name }}-windows-x86_64" -replace '/', '-'
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/release/sh705x-gui.exe, target/release/sh705x.exe, LICENSE, README.md $name
+          Copy-Item target/release/sh705x-gui.exe, target/release/sh705x.exe, target/release/sh705x-mcp.exe, LICENSE, README.md $name
           Compress-Archive $name "$name.zip"
       - name: Keep the zip (run by hand)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}

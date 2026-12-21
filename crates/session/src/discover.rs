@@ -82,7 +82,7 @@ impl Session {
     }
 
     /// Sends `payload` to the engine ECU (7E0) on the emulated CAN bus; its answer.
-    pub(crate) fn request(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
+    pub fn request(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
         let timing = Timing {
             answer_us: 100_000,
             more_us: 0,
