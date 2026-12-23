@@ -13,6 +13,7 @@ pub mod air;
 pub mod bus;
 pub mod crank;
 pub mod curves;
+pub mod physics;
 pub mod plants;
 pub mod rail;
 pub mod sensors;

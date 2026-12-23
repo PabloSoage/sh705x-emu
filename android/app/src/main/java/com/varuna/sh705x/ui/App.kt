@@ -297,6 +297,32 @@ private fun Load(
     }
 }
 
+/** The engine's physics beside the plants: a model, not measured; and its feed to the ECU. */
+@Composable
+private fun Physics() {
+    var lines by remember { mutableStateOf("") }
+    var feed by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            lines = Native.physics()
+            delay(500)
+        }
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp)) {
+            Text(stringResource(R.string.physics_title), style = MaterialTheme.typography.labelLarge)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = feed, onCheckedChange = {
+                    feed = it
+                    Native.physicsFeed(it)
+                })
+                Text(stringResource(R.string.physics_feed), style = MaterialTheme.typography.bodySmall)
+            }
+            Text(lines, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+        }
+    }
+}
+
 /** The ECU running: status, controls and the engine view. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -449,6 +475,8 @@ private fun Engine(frame: Frame, window: Int, onWindow: (Int) -> Unit, onOff: ()
             )
         }
     }
+
+    if (frame.plants != Frame.PLANTS_OFF) Physics()
 
     if (frame.plants != Frame.PLANTS_TURNING) {
         Text(stringResource(R.string.engine_speed, rpm), style = MaterialTheme.typography.labelLarge)

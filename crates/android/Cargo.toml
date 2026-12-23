@@ -13,6 +13,7 @@ name = "sh705x_jni"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+engine.workspace = true
 session.workspace = true
 plugins.workspace = true
 sh7059.workspace = true

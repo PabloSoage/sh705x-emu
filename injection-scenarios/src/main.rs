@@ -31,6 +31,15 @@ Usage:
                                [--follow <t,rpm,kmh.csv>] [--every <ms, 100>]
   All four also take [--eeprom <8 KB dump>] [--can <ID:DATA@MS>]... [--aot <library>]
                     [--sensor <key=value>]... (e.g. --sensor baro=80 for altitude)
+                    [--physics] [--feed-sensors] [--ambient <degC, 20>]
+
+--physics runs a model of the engine beside the plants (engine::physics: the cylinder
+degree by degree, the turbocharger's power balance, friction, coolant and oil) on the fuel,
+injection timing and boost the firmware asks for, and prints what it gives: peak cylinder
+pressure, combustion phasing, exhaust temperatures and back pressure, lambda, efficiency
+and g/kWh, coolant, oil temperature and pressure. None of it is measured on the car.
+--feed-sensors also feeds the firmware the coolant and the two exhaust temperatures it
+computes, so its protections (the fuel cut by exhaust temperature) act on them.
 
 accel plays a pedal against time (CSV with a header, t in s and pedal travel in %) with
 the engine free in gear: its speed comes from the firmware's net torque and the car's load,
@@ -53,7 +62,8 @@ Examples:
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    let phys = PhysicsFlags::take(&mut args)?;
 
     if args.len() < 2 {
         print_usage();
@@ -101,6 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            phys.apply(&mut opts.car);
             let res = run_scenario(&opts)?;
             print_scenario_result(&res);
         }
@@ -142,6 +153,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 millis: 450,
                 car,
             };
+            let mut opts = opts;
+            phys.apply(&mut opts.car);
             let table = run_grid(&opts)?;
             println!("{table}");
         }
@@ -186,6 +199,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => i += 1,
                 }
             }
+            phys.apply(&mut opts.car);
             let table = run_dyno(&opts)?;
             println!("{table}");
         }
@@ -247,6 +261,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if o.pedal.is_empty() {
                 return Err("accel needs --pedal-csv".into());
             }
+            phys.apply(&mut o.car);
             print!("{}", run_accel(&o)?);
         }
         _ => {
@@ -255,6 +270,121 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// The physics options, taken out of the arguments before any command reads them.
+#[derive(Clone, Copy, Debug, Default)]
+struct PhysicsFlags {
+    physics: bool,
+    feed: bool,
+    ambient_c: Option<f64>,
+}
+
+impl PhysicsFlags {
+    fn take(args: &mut Vec<String>) -> Result<Self, String> {
+        let mut f = Self::default();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--physics" => {
+                    f.physics = true;
+                    args.remove(i);
+                }
+                "--feed-sensors" => {
+                    f.feed = true;
+                    args.remove(i);
+                }
+                "--ambient" => {
+                    let v = args.get(i + 1).ok_or("--ambient needs degC")?;
+                    f.ambient_c = Some(v.parse().map_err(|_| format!("bad --ambient '{v}'"))?);
+                    args.drain(i..i + 2);
+                }
+                _ => i += 1,
+            }
+        }
+        Ok(f)
+    }
+
+    fn apply(&self, car: &mut CarInputs) {
+        car.physics |= self.physics;
+        car.feed |= self.feed;
+        car.ambient_c = self.ambient_c.or(car.ambient_c);
+    }
+}
+
+fn print_physics(s: &engine::physics::Snapshot, t: Option<&engine::physics::Thermal>) {
+    let c = &s.cycle;
+    let tb = &s.turbo;
+    println!("--- Engine physics (a model; not measured on the car) ---");
+    println!(
+        "Injection timing:       {:.1}° BTDC ({})",
+        s.soi_btdc,
+        if s.soi_from_firmware {
+            "the firmware's setpoint"
+        } else {
+            "assumed"
+        }
+    );
+    println!(
+        "Compression (no fuel):  {:.1} bar, {:.0} °C at TDC",
+        c.compression_bar, c.compression_c
+    );
+    println!(
+        "Peak cylinder pressure: {:.1} bar at {:.1}° ATDC, steepest rise {:.1} bar/°",
+        c.peak_bar, c.peak_deg, c.rise_bar_per_deg
+    );
+    println!(
+        "Combustion:             delay {:.1}°, start {:.1}°, premixed {:.0} %, CA10/50/90 {:.1}/{:.1}/{:.1}° ATDC, peak gas {:.0} °C",
+        c.delay_deg, c.start_deg, c.premixed * 100.0, c.ca10, c.ca50, c.ca90, c.peak_c
+    );
+    println!("Lambda:                 {:.2}", c.lambda);
+    println!(
+        "Torque / power:         {:.1} N·m, {:.1} kW (IMEP {:.2}, FMEP {:.2}, PMEP {:.2} bar)",
+        s.torque_nm, s.power_kw, c.imep_bar, s.fmep_bar, s.pmep_bar
+    );
+    println!(
+        "Efficiency:             {:.1} %, {:.0} g/kWh",
+        s.efficiency * 100.0,
+        s.bsfc
+    );
+    println!(
+        "Fuel energy goes to:    work {:.0} %, walls {:.0} %, exhaust {:.0} %, friction {:.0} %, pumping {:.0} %",
+        s.to_work * 100.0,
+        s.to_walls * 100.0,
+        s.to_exhaust * 100.0,
+        s.to_friction * 100.0,
+        s.to_pumping * 100.0
+    );
+    println!(
+        "Compressor:             ratio {:.2}, out {:.0} °C, {:.1} kW, corrected flow {:.3} kg/s; charge after intercooler {:.0} °C",
+        tb.ratio, tb.compressor_out_c, tb.compressor_kw, tb.corrected_flow, tb.charge_c
+    );
+    println!(
+        "Turbine:                in {:.0} °C at {:.0} kPa, out {:.0} °C at {:.0} kPa{}",
+        tb.before_c,
+        tb.before_kpa,
+        tb.after_c,
+        tb.after_kpa,
+        if tb.short {
+            " — the exhaust has not got the energy for this boost"
+        } else {
+            ""
+        }
+    );
+    if let Some(t) = t {
+        println!(
+            "Coolant / oil:          {:.1} °C / {:.1} °C, oil {:.2} bar (thermostat {:.0} %, fan {})",
+            t.coolant_c,
+            t.oil_c,
+            t.oil_bar,
+            t.thermostat * 100.0,
+            if t.fan { "on" } else { "off" }
+        );
+        println!(
+            "Exhaust sensors:        EGT1 {:.0} °C, EGT2 {:.0} °C; turbine housing {:.0} °C",
+            t.egt1_c, t.egt2_c, t.turbine_c
+        );
+    }
 }
 
 fn print_scenario_result(res: &runner::ScenarioResult) {
@@ -298,6 +428,18 @@ fn print_scenario_result(res: &runner::ScenarioResult) {
     println!("VGT Vane Duty Cycle:    {:.1}%", res.vgt_duty_pct);
     println!("SCV Pump Current:       {:.0} mA", res.scv_current_ma);
     println!("EGR Valve Position:     {:.1}%", res.egr_position_pct);
+    if res.soi_asked.is_finite() {
+        println!(
+            "Injection Timing Asked: {:.2}° BTDC (v_3974)",
+            res.soi_asked
+        );
+    }
+    for (cyl, deg, us) in &res.pulses {
+        println!("Injector {cyl} main pulse:  starts {deg:.1}° after crank tooth 0, {us:.0} µs");
+    }
+    if let Some(s) = &res.physics {
+        print_physics(s, res.thermal.as_ref());
+    }
     println!("Boost (turbo plant):    {:.1} kPa", res.boost_kpa);
     println!("Fresh Air (air plant):  {:.1} g/s", res.maf_gs);
     println!("---------------------------------");
@@ -307,4 +449,28 @@ fn print_scenario_result(res: &runner::ScenarioResult) {
         p_kw,
         p_kw * 1.35962
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_physics_flags_come_out_of_the_arguments() {
+        let mut args: Vec<String> =
+            "x dyno --physics --flash f.bin --ambient 35 --feed-sensors --gear 3"
+                .split(' ')
+                .map(String::from)
+                .collect();
+        let f = PhysicsFlags::take(&mut args).unwrap();
+        assert!(f.physics && f.feed);
+        assert_eq!(f.ambient_c, Some(35.0));
+        assert_eq!(args.join(" "), "x dyno --flash f.bin --gear 3");
+        let mut car = CarInputs::default();
+        f.apply(&mut car);
+        assert!(car.physics().is_some_and(|p| p.feed && p.ambient_c == 35.0));
+        assert!(CarInputs::default().physics().is_none());
+        let mut bad: Vec<String> = vec!["x".into(), "--ambient".into()];
+        assert!(PhysicsFlags::take(&mut bad).is_err());
+    }
 }

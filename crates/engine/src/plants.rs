@@ -11,6 +11,7 @@
 use crate::actuators::{Egr, Solenoid};
 use crate::bus::Road;
 use crate::crank::Crank;
+use crate::physics::{Physics, Snapshot, Thermal};
 use crate::rail::Rail;
 use crate::sensors::{Input, MAF_KEY, input, maf_hz};
 use crate::software::Software;
@@ -36,6 +37,8 @@ pub struct Wiring {
     pub quantity_at: Option<u32>,
     /// The rail pressure it asks for, MPa (what 0x308A reports), where its release is known.
     pub rail_asked_at: Option<u32>,
+    /// The main injection timing it asks for, ° BTDC, where its release is known.
+    pub soi_asked_at: Option<u32>,
 }
 
 /// The outputs of the Astra J's board (A17DTJ), found in its firmware NCLSW420AX36 [MED],
@@ -52,6 +55,7 @@ pub const ASTRA: Wiring = Wiring {
     torque_at: None,
     quantity_at: None,
     rail_asked_at: None,
+    soi_asked_at: None,
 };
 
 impl Wiring {
@@ -62,6 +66,7 @@ impl Wiring {
             torque_at: software.map(|s| s.ram.torque),
             quantity_at: software.map(|s| s.ram.quantity),
             rail_asked_at: software.map(|s| s.ram.rail_asked),
+            soi_asked_at: software.and_then(|s| s.ram.soi_asked),
             ..ASTRA
         }
     }
@@ -100,6 +105,10 @@ pub struct State {
     pub rail: f64,
     /// Road speed, km/h (0.0 in neutral or without a vehicle).
     pub kmh: f64,
+    /// The engine's physics at this moment, if the plants run it (see [`Plants::physics`]).
+    pub physics: Option<Snapshot>,
+    /// Its slow state: coolant, oil, turbine housing, exhaust sensors.
+    pub thermal: Option<Thermal>,
 }
 
 /// The plants and the inputs they feed.
@@ -131,6 +140,11 @@ pub struct Plants {
     pub turbo: Turbo,
     /// The high-pressure fuel rail.
     pub rail: Rail,
+    /// The engine's physics (cylinder, turbocharger, cooling and oil), if asked for: a
+    /// model that reads the fuel, the timing and the boost and gives pressures and
+    /// temperatures; with [`Physics::feed`] it feeds the firmware its coolant and exhaust
+    /// temperature sensors.
+    pub physics: Option<Physics>,
     scv_in: &'static Input,
     egr_in: &'static Input,
     boost_in: &'static Input,
@@ -167,6 +181,7 @@ impl Plants {
             egr: Egr::new(),
             turbo: Turbo::new(),
             rail,
+            physics: None,
             scv_in: input("scv-feedback").expect("scv-feedback curve"),
             egr_in: input("egr").expect("egr curve"),
             boost_in: input("boost").expect("boost curve"),
@@ -237,6 +252,36 @@ impl Plants {
         } else {
             0.0
         };
+        if let Some(ph) = self.physics.as_mut() {
+            let soi = w
+                .soi_asked_at
+                .map(|a| f32_at(m, a))
+                .filter(|v| v.is_finite() && (-30.0..60.0).contains(v));
+            let inputs = crate::physics::Inputs {
+                rpm: self.rpm,
+                fuel_mm3: burnt,
+                soi_btdc: soi,
+                manifold_kpa: boost,
+                baro_kpa: self.rest_kpa,
+                ambient_c: ph.ambient_c,
+                air_g_s: maf,
+                egr_share: crate::air::egr_fraction(egr),
+                rail_mpa: if rail.is_finite() { rail } else { 30.0 },
+                coolant_c: ph.thermal.coolant_c,
+            };
+            let known = self.rpm > 0.0 && w.quantity_at.is_some() && burnt.is_finite();
+            ph.step(known.then_some(&inputs), kmh, dt);
+            if ph.feed {
+                for (key, v) in [
+                    ("coolant", ph.thermal.coolant_c),
+                    ("egt1", ph.thermal.egt1_c),
+                    ("egt2", ph.thermal.egt2_c),
+                ] {
+                    let i = input(key).expect("known sensor");
+                    m.chip.adc.input[i.channel] = i.code(v);
+                }
+            }
+        }
         State {
             rpm: self.rpm,
             scv_duty,
@@ -250,6 +295,8 @@ impl Plants {
             quantity,
             rail,
             kmh,
+            physics: self.physics.as_ref().and_then(|p| p.latest),
+            thermal: self.physics.as_ref().map(|p| p.thermal),
         }
     }
 }

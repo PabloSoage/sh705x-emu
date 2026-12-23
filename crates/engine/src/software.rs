@@ -37,6 +37,14 @@ pub struct Ram {
     pub scv_command: u32,
     /// The VGT command, % (0x2041).
     pub vgt_command: u32,
+    /// The main injection timing it asks for, degrees before TDC, where found: AX36 and AX39
+    /// only. The function at 0x6B818 sums the base timing (four maps by speed and fuel,
+    /// blended by the coolant, 0x48004) and six corrections, limits it to −45…20°, and
+    /// stores it here; in one mode (FFFF18F0 at 300 or more) it takes another chain's value
+    /// instead [DER]. Raising the four base maps by 3° raises this by 3° and moves every
+    /// injector pulse 3° earlier (200 µs at 2500 rpm); raising the map of that other chain
+    /// moves neither at full load [MED].
+    pub soi_asked: Option<u32>,
 }
 
 /// The releases known, the project's own first.
@@ -73,6 +81,7 @@ pub const KNOWN: &[Software] = &[
             rail_asked: 0xFFFE_FAB8,
             scv_command: 0xFFFE_FB54,
             vgt_command: 0xFFFE_FF7C,
+            soi_asked: None,
         },
     },
     Software {
@@ -88,6 +97,7 @@ pub const KNOWN: &[Software] = &[
             rail_asked: 0xFFFE_FAB8,
             scv_command: 0xFFFE_FB54,
             vgt_command: 0xFFFE_FF78,
+            soi_asked: None,
         },
     },
 ];
@@ -104,6 +114,7 @@ const AX: Ram = Ram {
     rail_asked: 0xFFFE_F924,
     scv_command: 0xFFFE_F9C0,
     vgt_command: 0xFFFE_FDDC,
+    soi_asked: Some(0xFFFF_3974),
 };
 
 /// The release of `flash`, if it is one of those known.

@@ -7,6 +7,7 @@
 //! function, and no such function is modelled or touched here.
 
 use engine::bus::{Merged, Periodic, Road, RollingWheels};
+use engine::physics::{Physics, Snapshot, Thermal};
 use engine::plants::{f32_at, Plants, Wiring, ASTRA};
 use engine::sensors::{maf_hz, pedal_sensors, Sensors, MAF_KEY};
 use engine::vehicle::Vehicle;
@@ -134,6 +135,42 @@ pub struct ScenarioResult {
     pub boost_kpa: f64,
     /// Fresh air the air plant gives (and the MAF reports), g/s.
     pub maf_gs: f64,
+    /// The main injection timing the firmware asks for, ° BTDC (NaN where not known).
+    pub soi_asked: f64,
+    /// The injectors' main pulses in the last engine cycle: (cylinder 1..4 as TO8I..L,
+    /// start in crank degrees after the crank wheel's first tooth, width µs).
+    pub pulses: Vec<(u8, f64, f64)>,
+    /// The engine's physics at the end, with `--physics`.
+    pub physics: Option<Snapshot>,
+    /// Its slow state.
+    pub thermal: Option<Thermal>,
+}
+
+/// The longest pulse of each injector output (TO8I..L) over the last engine cycle at a
+/// steady `rpm`: (cylinder, start in degrees after tooth 0 of the crank wheel, width µs).
+/// The wheel turns from cycle 0 with tooth 0 first ([`engine::wheel::Wheels::new`]).
+pub fn main_pulses(m: &Machine, rpm: f64) -> Vec<(u8, f64, f64)> {
+    let per_deg = engine::wheel::CYCLES_PER_S * 60.0 / (rpm * 360.0);
+    let Some(&(_, _, newest)) = m.chip.atu.pulses.back() else {
+        return Vec::new();
+    };
+    let from = newest as f64 - 720.0 * per_deg;
+    let mut out = Vec::new();
+    for output in 8u8..12 {
+        let best = m
+            .chip
+            .atu
+            .pulses
+            .iter()
+            .filter(|(o, start, _)| *o == output && *start as f64 >= from)
+            .max_by_key(|(_, start, end)| end - start);
+        if let Some(&(_, start, end)) = best {
+            let deg = (start as f64 / per_deg) % 720.0;
+            let us = (end - start) as f64 / engine::wheel::CYCLES_PER_S * 1e6;
+            out.push((output - 7, deg, us));
+        }
+    }
+    out
 }
 
 /// What the firmware reads from the rest of the car and the tool cannot make up: without
@@ -150,6 +187,13 @@ pub struct CarInputs {
     /// Sensors read other than at their warm defaults, `key=value` in physical units
     /// (engine::sensors), e.g. `baro=80` for altitude.
     pub sensors: Vec<String>,
+    /// Run the engine's physics beside the plants (`--physics`).
+    pub physics: bool,
+    /// Feed the firmware the coolant and exhaust temperatures the physics computes
+    /// (`--feed-sensors`; implies `--physics`).
+    pub feed: bool,
+    /// Ambient air for the physics, °C (`--ambient`, 20 by default).
+    pub ambient_c: Option<f64>,
 }
 
 impl CarInputs {
@@ -174,6 +218,25 @@ impl CarInputs {
     /// always rested at.
     pub fn sensors(&self, s: &mut Sensors) -> Result<f64, String> {
         sensors_over(&self.sensors, s)
+    }
+
+    /// The physics to run, if asked for: the A17DTJ at the coolant given with `--sensor`
+    /// (85 °C by default) in air at `--ambient`.
+    pub fn physics(&self) -> Option<Physics> {
+        if !(self.physics || self.feed) {
+            return None;
+        }
+        let coolant = self
+            .sensors
+            .iter()
+            .filter_map(|kv| engine::sensors::parse(kv).ok())
+            .filter(|(k, _)| *k == "coolant")
+            .map(|(_, v)| v)
+            .next_back()
+            .unwrap_or(85.0);
+        let mut p = Physics::a17dtj(coolant, self.ambient_c.unwrap_or(20.0));
+        p.feed = self.feed;
+        Some(p)
     }
 
     /// Gives `m` the native library, if there is one. Same results as without it, faster.
@@ -292,9 +355,11 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
         torque_at: Some(addrs.net_trq),
         quantity_at: Some(addrs.fuel_requested),
         rail_asked_at: Some(addrs.rail_pressure_desired),
+        soi_asked_at: engine::software::identify(&bytes).and_then(|s| s.ram.soi_asked),
         ..ASTRA
     };
     let mut plants = Plants::new(wiring, opts.rpm, None, rest_kpa, 30.0);
+    plants.physics = opts.car.physics();
 
     let mut last_vgt = 0.0;
     let mut last_scv_ma = 0.0;
@@ -305,6 +370,13 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
         m.run(1000 * bridge::link::CYCLES_PER_US);
         m.chip.hcan.ch[0].outbox.clear();
         let st = plants.step(&mut m, 0.001);
+        // A steady point: the exhaust sensors and the turbine housing are where it takes
+        // them, as if it had been held long enough (their lags are for `accel`).
+        if let Some(ph) = plants.physics.as_mut() {
+            if let Some(s) = ph.latest {
+                ph.thermal.settle(&s, ph.ambient_c);
+            }
+        }
 
         last_vgt = st.vgt_duty.unwrap_or(0.0) * 100.0;
         last_scv_ma = st.scv_ma;
@@ -331,6 +403,10 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
         egr_position_pct: last_egr,
         boost_kpa: last_boost,
         maf_gs: last_maf,
+        soi_asked: wiring.soi_asked_at.map_or(f64::NAN, |a| f32_at(&m, a)),
+        pulses: main_pulses(&m, opts.rpm),
+        physics: plants.physics.as_ref().and_then(|p| p.latest),
+        thermal: plants.physics.as_ref().map(|p| p.thermal),
     })
 }
 
@@ -349,6 +425,19 @@ mod tests {
         assert_eq!(
             (car.can.len(), car.can[0].0.id, car.can[0].1),
             (1, 0x4E9, 760.0)
+        );
+    }
+
+    #[test]
+    fn a_barometer_given_is_where_the_manifold_rests() {
+        let mut car = CarInputs::default();
+        assert!(car.option("--sensor", "baro=70").unwrap());
+        assert!(car.option("--sensor", "nonsense").is_err());
+        let mut s = Sensors::idle();
+        assert_eq!(car.sensors(&mut s).unwrap(), 70.0);
+        assert_eq!(
+            CarInputs::default().sensors(&mut Sensors::idle()).unwrap(),
+            100.0
         );
     }
 }

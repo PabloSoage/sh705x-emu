@@ -38,6 +38,8 @@ pub enum Order {
     Sensor(String, f64),
     /// Put the plants around the ECU, or take them away.
     Plants(PlantMode),
+    /// Feed the firmware the temperatures of the engine's physics, or stop.
+    PhysicsFeed(bool),
     /// All sensors and the speed at once: ignition on and still (false) or idling.
     Preset(bool),
     /// Paused, run to the next tooth position (6°).
@@ -128,6 +130,8 @@ pub struct Status {
     pub flat_out: bool,
     /// Where the recorded drive is, if there is one: seconds into it, and its length.
     pub drive: Option<(f64, f64)>,
+    /// The engine's physics as text (see [`engine::physics::report`]), with the plants on.
+    pub physics: Vec<String>,
 }
 
 /// Numbers before the columns in a [`Live::frame`].
@@ -353,6 +357,7 @@ fn run(
                     let _ = ecu.set_sensor(&k, v);
                 }
                 Order::Plants(p) => ecu.set_plants(p),
+                Order::PhysicsFeed(on) => ecu.set_physics_feed(on),
                 Order::Preset(idle) => ecu.preset(idle),
                 Order::NextTooth => {
                     running = false;
@@ -495,6 +500,14 @@ fn run(
                 adc: m.chip.adc.input,
                 flat_out,
                 drive: ecu.drive().map(|d| (d.t, d.seconds)),
+                physics: ecu
+                    .plant
+                    .as_ref()
+                    .and_then(|p| {
+                        p.thermal
+                            .map(|t| engine::physics::report(p.physics.as_ref(), &t))
+                    })
+                    .unwrap_or_default(),
             };
             lock(&plugins).0 = ecu.plugins.status();
             if dbg.on {

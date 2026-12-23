@@ -215,6 +215,29 @@ impl Server {
                 ecu.s.set_plants(mode);
                 Ok(format!("plants: {:?}", ecu.s.plant_mode))
             }
+            "engine_physics" => {
+                match ecu.s.plant.as_ref().and_then(|p| p.thermal.map(|t| (p, t))) {
+                    Some((p, t)) => {
+                        let mut out = engine::physics::report(p.physics.as_ref(), &t);
+                        out.push(format!(
+                            "  feeding the ECU its temperatures: {}",
+                            if ecu.s.physics_feed { "yes" } else { "no" }
+                        ));
+                        Ok(out.join("\n"))
+                    }
+                    None => Err("the plants are off: set_plants held or turning first".into()),
+                }
+            }
+            "set_physics_feed" => {
+                let on = a
+                    .get("on")
+                    .and_then(Value::as_bool)
+                    .ok_or("on (true or false) is needed")?;
+                ecu.s.set_physics_feed(on);
+                Ok(format!(
+                    "feeding the ECU its coolant and exhaust temperatures: {on}"
+                ))
+            }
             "elm" => {
                 let line = str_arg(a, "command").ok_or("command is needed")?;
                 let out = ecu.console.line(&mut ecu.s, &mut ecu.can, line);
@@ -821,6 +844,16 @@ fn tools() -> Value {
             "name": "set_plants",
             "description": "The plants around the ECU: off; held (actuators answer, crankshaft at the set speed); turning (the engine runs on the firmware's torque).",
             "inputSchema": { "type": "object", "properties": { "mode": { "type": "string", "enum": ["off", "held", "turning"] } }, "required": ["mode"] }
+        },
+        {
+            "name": "engine_physics",
+            "description": "What a model of the engine gives on what the firmware asks for (fuel, injection timing, boost), beside the plants: peak cylinder pressure, compression pressure and temperature, combustion phasing (CA10/50/90), lambda, brake torque, efficiency and g/kWh, where the fuel's energy goes, compressor and turbine pressures and temperatures, coolant, oil temperature and pressure, what the exhaust sensors would read. None of it is measured; the ECU measures no cylinder or oil pressure. Needs the plants on.",
+            "inputSchema": { "type": "object" }
+        },
+        {
+            "name": "set_physics_feed",
+            "description": "Feeds the firmware the coolant and the two exhaust gas temperatures the engine model computes, instead of the sensors as set, so its protections (the fuel cut by exhaust temperature) act on them; false gives the sensors back.",
+            "inputSchema": { "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] }
         },
         {
             "name": "elm",

@@ -24,6 +24,8 @@
     <string name="power_off">Power off</string>
     <string name="speed">Speed</string>
     <string name="real_time">Real time</string>
+    <string name="physics_title">Engine physics (a model, not measured)</string>
+    <string name="physics_feed">Feed the ECU its coolant and exhaust temperatures</string>
     <string name="plants">Plants</string>
     <string name="plants_off">Off</string>
     <string name="plants_held">Held</string>

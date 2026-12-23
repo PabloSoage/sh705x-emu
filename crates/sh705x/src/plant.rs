@@ -103,6 +103,16 @@ pub fn plant(o: &PlantOptions) -> Result<String, String> {
         ));
     }
 
+    let coolant = o
+        .ecu
+        .sensors
+        .iter()
+        .filter_map(|kv| engine::sensors::parse(kv).ok())
+        .filter(|(k, _)| *k == "coolant")
+        .map(|(_, v)| v)
+        .next_back()
+        .unwrap_or(85.0);
+    rig.plants.physics = Some(engine::physics::Physics::a17dtj(coolant, 20.0));
     let samples = o.millis * 1000 / o.step_us.max(1);
     let mut trace: Vec<Sample> = Vec::new();
     for k in 0..samples {
@@ -253,6 +263,12 @@ pub fn plant(o: &PlantOptions) -> Result<String, String> {
             mean(|r| r.vgt),
         )
         .unwrap();
+    }
+    if let Some(ph) = &rig.plants.physics {
+        writeln!(out).unwrap();
+        for line in engine::physics::report(ph.latest.as_ref(), &ph.thermal) {
+            writeln!(out, "{line}").unwrap();
+        }
     }
     Ok(out)
 }

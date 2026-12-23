@@ -212,9 +212,11 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
         torque_at: Some(addrs.net_trq),
         quantity_at: Some(addrs.fuel_requested),
         rail_asked_at: Some(addrs.rail_pressure_desired),
+        soi_asked_at: engine::software::identify(&bytes).and_then(|s| s.ram.soi_asked),
         ..ASTRA
     };
     let mut plants = Plants::new(wiring, rpm0, Some(Crank::new(rpm0)), rest_kpa, o.intake_c);
+    plants.physics = o.car.physics();
     if o.follow.is_none() {
         plants.vehicle = Some(vehicle);
         plants.road = Some(road.clone());
@@ -228,6 +230,9 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
     let mut out = String::from("t,pedal,rpm,kmh,torque,fuel,pedal_ram");
     for w in &o.watch {
         write!(out, ",0x{:08X}", w.addr).unwrap();
+    }
+    if plants.physics.is_some() {
+        out.push_str(",soi,pmax_bar,ca50,t3_c,egt1_c,egt2_c,p3_kpa,lambda,g_kwh,model_nm,coolant_c,oil_c,oil_bar");
     }
     out.push('\n');
     let mut last: Option<f64> = None;
@@ -271,6 +276,28 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
             .unwrap();
             for w in &o.watch {
                 write!(out, ",{:.3}", w.read(&m)).unwrap();
+            }
+            if let (Some(s), Some(th)) = (st.physics, st.thermal) {
+                write!(
+                    out,
+                    ",{:.1},{:.1},{:.1},{:.0},{:.0},{:.0},{:.0},{:.2},{:.0},{:.1},{:.1},{:.1},{:.2}",
+                    s.soi_btdc,
+                    s.cycle.peak_bar,
+                    s.cycle.ca50,
+                    s.turbo.before_c,
+                    th.egt1_c,
+                    th.egt2_c,
+                    s.turbo.before_kpa,
+                    s.cycle.lambda,
+                    s.bsfc,
+                    s.torque_nm,
+                    th.coolant_c,
+                    th.oil_c,
+                    th.oil_bar
+                )
+                .unwrap();
+            } else if plants.physics.is_some() {
+                out.push_str(",,,,,,,,,,,,,");
             }
             out.push('\n');
         }

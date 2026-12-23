@@ -214,6 +214,34 @@ pub extern "system" fn Java_com_varuna_sh705x_Native_plants<'l>(
     })
 }
 
+/// The engine's physics beside the plants, as lines of text; empty with the plants off.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_physics<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+) -> jstring {
+    string(&mut env, |_| {
+        Ok(lock(&LIVE)
+            .as_ref()
+            .map(|l| l.status().physics.join("\n"))
+            .unwrap_or_default())
+    })
+}
+
+/// Feeds the firmware the coolant and exhaust temperatures of the engine's physics, or
+/// gives it back the sensors as set.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_physicsFeed<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    on: jboolean,
+) {
+    unit(&mut env, |_| {
+        send(Order::PhysicsFeed(on));
+        Ok(())
+    })
+}
+
 /// All sensors and the speed at once: ignition on and still, or idling.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_varuna_sh705x_Native_preset<'l>(

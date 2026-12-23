@@ -38,7 +38,7 @@ usage: sh705x info  --flash <flash.bin> [--eeprom <eeprom.bin>]
                     [--a2l <file.a2l> --show <name>... [--sample <instructions>]]
        sh705x caldiff --a2l <file.a2l> <a.bin> <b.bin> [--a2l-b <other.a2l>]
                     [--show <object>]...
-       sh705x a2l   --a2l <file.a2l> [--show <text>]...
+       sh705x a2l   --a2l <file.a2l> [--show <text>]... [<flash.bin>]
        sh705x flashmap --flash <flash.bin> --out <map.png> [--a2l <file.a2l>]
                     [--width <pixels>] [--per <bytes>] [the ECU options of obd]
        sh705x serve --flash <flash.bin> [--eeprom <eeprom.bin>] [--port <port>]
@@ -103,7 +103,8 @@ commands:
           differ); --a2l-b describes the second image when it is another release
           (objects matched by name)
   a2l     what an ASAP2 file holds, and with --show the measurements and objects whose
-          name or description contains the text
+          name or description contains the text; given a flash image, each object's values
+          (axes, then a row of cells per point of the second axis)
   flashmap  draw the flash, a pixel for every --per bytes (16), --width pixels a row
           (512): the code the firmware executes in --boot instructions (80 M; 0 marks
           none), the calibration data the A2L describes, the maps found by their
@@ -564,10 +565,14 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
             let a2l = a2l.ok_or_else(|| format!("{cmd} needs --a2l <file.a2l>"))?;
             if cmd == "a2l" {
-                if let Some(f) = files.first() {
-                    return Err(format!("a2l takes no argument '{}'", f.display()));
+                if let Some(f) = files.get(1) {
+                    return Err(format!(
+                        "a2l takes one image at most, not '{}'",
+                        f.display()
+                    ));
                 }
-                return Ok(Command::A2l(A2lOptions { a2l, show }));
+                let flash = files.pop();
+                return Ok(Command::A2l(A2lOptions { a2l, show, flash }));
             }
             let [a, b]: [PathBuf; 2] = files
                 .try_into()

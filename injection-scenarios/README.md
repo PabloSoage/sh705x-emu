@@ -76,6 +76,23 @@ the barometer reads 98 kPa and the manifold rests at 100). On AX36NCLSW420 at fu
 4th, 2200–3000 rpm, that takes the torque from 209–233 N·m down to 181–190 N·m and the
 boost setpoint from 201–229 kPa to 140–152 kPa [MED].
 
+`--physics` runs the engine's physics (`engine::physics`) beside the plants and prints it:
+`scenario` the whole of it, `dyno` a second table (the firmware's injection timing, peak
+cylinder pressure, CA50, the temperature before the turbine and what the first exhaust
+sensor reads, back pressure, lambda, g/kWh, efficiency, the model's torque against the
+firmware's, the air after the compressor), `accel` thirteen more columns.
+`--feed-sensors` also feeds the firmware the coolant and exhaust temperatures it computes;
+`--ambient <°C>` sets the air outside (20). In `scenario`, `grid` and `dyno` a point is
+held, so the exhaust sensors and the turbine housing are where it takes them; in `accel`
+they follow with their lags. Where the injectors fire (not in this public build), `scenario`
+also gives each one's main pulse in crank degrees.
+
+At full pedal in 4th on AX36NCLSW420 the model gives 70–116 bar of peak pressure, CA50 at
+11–23° after TDC, 500–705 °C before the turbine and lambda 1.31–1.79 from 1500 to 4500 rpm;
+with 40 °C outside and its temperatures fed, the first exhaust sensor reaches 640–653 °C
+from 3500 to 4100 rpm, where the firmware's fuel limit by exhaust temperature begins
+(644 °C) [MED of the model; not measured on the car].
+
 Every command takes `--aot <library>`: the firmware run natively, from a library that
 `sh705x aot-compile` built for the same flash (see `crates/aot`). The output is the same as
 without it, to the last digit; long runs (`accel`, a whole `grid`) take less time.

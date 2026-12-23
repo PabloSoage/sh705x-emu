@@ -700,6 +700,7 @@ impl App {
                             ui.end_row();
                         }
                     });
+                    physics_panel(ui, p, s.physics_feed, &mut |on| self.send(Cmd::PhysicsFeed(on)));
                 }
                 ui.label("Sensors as the ECU reports them:");
                 for &(key, value) in &s.engine.sensors.values {
@@ -938,6 +939,153 @@ fn sensor_range(key: &str) -> (std::ops::RangeInclusive<f64>, &'static str) {
     }
 }
 
+/// The engine's physics beside the plants: what a model of the cylinder, the turbocharger,
+/// the coolant and the oil gives on what the firmware asks for. None of it is measured.
+pub(crate) fn physics_panel(
+    ui: &mut egui::Ui,
+    p: &engine::plants::State,
+    feed: bool,
+    send: &mut dyn FnMut(bool),
+) {
+    egui::CollapsingHeader::new("Engine physics (a model, not measured)")
+        .default_open(true)
+        .show(ui, |ui| {
+            let mut on = feed;
+            if ui
+                .checkbox(&mut on, "Feed the ECU its coolant and exhaust temperatures")
+                .on_hover_text(
+                    "The firmware reads the coolant and the two exhaust temperature sensors \
+                     from this model instead of the values set below, so its protections act \
+                     on them",
+                )
+                .changed()
+            {
+                send(on);
+            }
+            let Some(t) = p.thermal else {
+                return;
+            };
+            let num = |v: f64, unit: &str, digits: usize| {
+                if v.is_finite() {
+                    format!("{v:.digits$} {unit}")
+                } else {
+                    "-".into()
+                }
+            };
+            egui::Grid::new("physics").striped(true).show(ui, |ui| {
+                let mut rows: Vec<(&str, String, &str)> = Vec::new();
+                if let Some(s) = &p.physics {
+                    let c = &s.cycle;
+                    let tb = &s.turbo;
+                    rows.extend([
+                        (
+                            "injection",
+                            format!("{:.1}° BTDC", s.soi_btdc),
+                            if s.soi_from_firmware {
+                                "the firmware's setpoint"
+                            } else {
+                                "assumed"
+                            },
+                        ),
+                        (
+                            "compression",
+                            num(c.compression_bar, "bar", 1),
+                            "at TDC with no fuel",
+                        ),
+                        (
+                            "compression T",
+                            num(c.compression_c, "°C", 0),
+                            "at TDC with no fuel",
+                        ),
+                        (
+                            "peak pressure",
+                            num(c.peak_bar, "bar", 1),
+                            "in the cylinder",
+                        ),
+                        ("at", format!("{:.1}° ATDC", c.peak_deg), ""),
+                        (
+                            "pressure rise",
+                            num(c.rise_bar_per_deg, "bar/°", 1),
+                            "steepest",
+                        ),
+                        ("ignition delay", num(c.delay_deg, "°", 1), ""),
+                        (
+                            "CA50",
+                            format!("{:.1}° ATDC", c.ca50),
+                            "half the fuel burnt",
+                        ),
+                        ("peak gas T", num(c.peak_c, "°C", 0), "mean in the cylinder"),
+                        ("lambda", num(c.lambda, "", 2), ""),
+                        (
+                            "torque",
+                            num(s.torque_nm, "N·m", 1),
+                            "brake, from the model",
+                        ),
+                        ("power", num(s.power_kw, "kW", 1), ""),
+                        ("efficiency", num(s.efficiency * 100.0, "%", 1), "brake"),
+                        ("consumption", num(s.bsfc, "g/kWh", 0), ""),
+                        (
+                            "to walls",
+                            num(s.to_walls * 100.0, "%", 0),
+                            "of the fuel's energy",
+                        ),
+                        ("to exhaust", num(s.to_exhaust * 100.0, "%", 0), ""),
+                        ("to friction", num(s.to_friction * 100.0, "%", 0), ""),
+                        ("compressor", num(tb.ratio, "", 2), "pressure ratio"),
+                        ("after compr.", num(tb.compressor_out_c, "°C", 0), ""),
+                        (
+                            "charge air",
+                            num(tb.charge_c, "°C", 0),
+                            "after the intercooler",
+                        ),
+                        ("before turbine", num(tb.before_c, "°C", 0), ""),
+                        (
+                            "back pressure",
+                            num(tb.before_kpa, "kPa", 0),
+                            "before the turbine",
+                        ),
+                        ("after turbine", num(tb.after_c, "°C", 0), ""),
+                        (
+                            "turbine energy",
+                            if tb.short {
+                                "short".into()
+                            } else {
+                                "enough".into()
+                            },
+                            "for the boost there is",
+                        ),
+                    ]);
+                }
+                rows.extend([
+                    ("coolant", num(t.coolant_c, "°C", 1), "the model's"),
+                    ("oil", num(t.oil_c, "°C", 1), "not measured by the ECU"),
+                    (
+                        "oil pressure",
+                        num(t.oil_bar, "bar", 2),
+                        "not measured by the ECU",
+                    ),
+                    ("turbine housing", num(t.turbine_c, "°C", 0), ""),
+                    (
+                        "EGT1 / EGT2",
+                        format!("{:.0} / {:.0} °C", t.egt1_c, t.egt2_c),
+                        "what the sensors would read",
+                    ),
+                    (
+                        "thermostat",
+                        num(t.thermostat * 100.0, "%", 0),
+                        if t.fan { "fan on" } else { "fan off" },
+                    ),
+                ]);
+                for (name, value, note) in rows {
+                    ui.monospace(name);
+                    ui.monospace(value);
+                    ui.label(note);
+                    ui.end_row();
+                }
+            });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,7 +1258,29 @@ mod tests {
             taken: 3,
             per_second: 1000.0,
         }];
-        snap.plant = Some(engine::plants::State::default());
+        // The plants with the engine's physics at a full-load point, so its panel draws.
+        let full = engine::physics::snapshot(
+            &engine::physics::Geometry::A17DTJ,
+            &engine::physics::Turbo::A17DTJ,
+            &engine::physics::Inputs {
+                rpm: 2500.0,
+                fuel_mm3: 55.0,
+                soi_btdc: Some(6.0),
+                manifold_kpa: 220.0,
+                baro_kpa: 98.0,
+                ambient_c: 20.0,
+                air_g_s: 75.0,
+                egr_share: 0.0,
+                rail_mpa: 110.0,
+                coolant_c: 90.0,
+            },
+            95.0,
+        );
+        snap.plant = Some(engine::plants::State {
+            physics: Some(full),
+            thermal: Some(engine::physics::Thermal::warm(90.0)),
+            ..Default::default()
+        });
         // Some history for the engine view: the crank turning, an injector pulse.
         {
             let mut sc = snap.scope.lock().unwrap();

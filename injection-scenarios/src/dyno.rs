@@ -59,6 +59,7 @@ pub fn run_dyno(opts: &DynoOptions) -> Result<String, String> {
     )
     .unwrap();
 
+    let mut physics = String::new();
     let mut current_rpm = opts.start_rpm;
     while current_rpm <= opts.end_rpm + 1.0 {
         let sc_a = ScenarioOptions {
@@ -70,6 +71,31 @@ pub fn run_dyno(opts: &DynoOptions) -> Result<String, String> {
             car: opts.car.clone(),
         };
         let res_a = run_scenario(&sc_a)?;
+        if let Some(s) = &res_a.physics {
+            let t = res_a
+                .thermal
+                .unwrap_or(engine::physics::Thermal::warm(85.0));
+            let inj = res_a.pulses.first().map_or(f64::NAN, |p| p.1);
+            writeln!(
+                physics,
+                "{:6.0} | {:5.1} | {:6.1} | {:6.1} | {:5.1} | {:6.0} | {:6.0} | {:6.0} | {:5.2} | {:5.0} | {:5.1} | {:7.1} | {:6.1}{}",
+                current_rpm,
+                s.soi_btdc,
+                inj,
+                s.cycle.peak_bar,
+                s.cycle.ca50,
+                s.turbo.before_c,
+                t.egt1_c,
+                s.turbo.before_kpa,
+                s.cycle.lambda,
+                s.bsfc,
+                s.efficiency * 100.0,
+                s.torque_nm,
+                s.turbo.compressor_out_c,
+                if s.turbo.short { " short" } else { "" }
+            )
+            .unwrap();
+        }
 
         // P (kW) = Torque (Nm) * RPM * 2*pi / 60000
         let p_kw = res_a.delivered_trq_nm * current_rpm * std::f64::consts::PI / 30000.0;
@@ -120,6 +146,31 @@ pub fn run_dyno(opts: &DynoOptions) -> Result<String, String> {
         }
 
         current_rpm += opts.step_rpm;
+    }
+
+    if !physics.is_empty() {
+        writeln!(out).unwrap();
+        writeln!(
+            out,
+            "--- Engine physics of flash A (a model; not measured on the car) ---"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "{:>6} | {:>5} | {:>6} | {:>6} | {:>5} | {:>6} | {:>6} | {:>6} | {:>5} | {:>5} | {:>5} | {:>7} | {:>6}",
+            "RPM", "SOI°", "Inj1°", "Pmax", "CA50", "T3 °C", "EGT1", "p3 kPa", "λ", "g/kWh", "eff %", "Model Nm", "T2c °C"
+        )
+        .unwrap();
+        out.push_str(&physics);
+        writeln!(
+            out,
+            "SOI°: the firmware's setpoint, ° BTDC; Inj1°: injector 1's main pulse, ° after crank tooth 0;\n\
+             Pmax: peak cylinder pressure, bar; CA50, ° ATDC; T3: before the turbine; EGT1: what the\n\
+             first exhaust sensor reads; p3: back pressure before the turbine; Model Nm: the model's\n\
+             brake torque, against the firmware's own figure above; T2c: after the compressor;\n\
+             short: the exhaust has not got the energy for the boost asked."
+        )
+        .unwrap();
     }
 
     Ok(out)

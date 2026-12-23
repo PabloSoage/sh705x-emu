@@ -155,14 +155,14 @@ second, which makes it a reference oracle rather than an emulator.
 | `crates/sh2e` | SH-2E core: registers, reset, and the `Bus` trait it runs against |
 | `crates/sh7059` | The SH7059: address map, flash, RAM, register area, peripherals (INTC, CMT, WDT, DMAC, SCI, A/D, ATU-II, HCAN-II, SYSCR1/2), debugging aids, and `Machine`, which runs CPU and chip on one clock |
 | `crates/board` | The ECU board: the four 93C86 EEPROMs, the output status chips and fault lines, and how they are wired |
-| `crates/engine` | The simulated engine: crank and cam wheels, sensors with the firmware's A/D curves, the MAF, periodic frames of other CAN nodes |
+| `crates/engine` | The simulated engine: crank and cam wheels, sensors with the firmware's A/D curves, the MAF, periodic frames of other CAN nodes, the plants, and the engine's physics (cylinder, turbocharger, coolant and oil) |
 | `crates/bridge` | The CAN bus as a diagnostic tool sees it, in virtual or real time; ISO-TP; an ELM327; a TCP server; an emulated Scanmatik SM3 |
 | `crates/j2534` | `sh705x_j2534.dll`: a J2534 pass-thru DLL whose adapter is the emulated SM3, for GDS2 and other Windows tools; ISO 15765 on this side |
 | `crates/aot` | The firmware compiled ahead of time to C and built by clang into a shared library that `Machine::run` calls; the one crate with `unsafe` (FFI) |
 | `crates/sh705x` | Command-line front end |
 | `crates/session` | The ECU as an interactive front end drives it: wired into its car, the plants around it, run a slice, a tooth or an edge at a time, the history the engine view draws, and the maps it reads (traced, decoded, their call sites read, their inputs named) |
 | `crates/mcp` | `sh705x-mcp`: an MCP server on stdio, so agents power on, run, step, inspect and diagnose the emulated ECU with tools |
-| `crates/gui` | `sh705x-gui`: a load screen for the images, then registers, code with breakpoints, memory, CAN, interrupts by priority with their rates, A2L variables watched and plotted, the flash map, the engine (speed, sensors in physical units, and the plants) and an ELM327 console, live (egui) |
+| `crates/gui` | `sh705x-gui`: a load screen for the images, then registers, code with breakpoints, memory, CAN, interrupts by priority with their rates, A2L variables watched and plotted, the flash map, the engine (speed, sensors in physical units, the plants and the engine's physics) and an ELM327 console, live (egui) |
 | `crates/plugins` | Plugins: WebAssembly modules in a sandbox, on the ECU's bus and in its memory; installed from a file or from a source with its own token |
 | `plugins/` | Writing plugins: the Rust SDK (`sh705x-plugin`), an example, and the guide |
 | `crates/android` | The Android app's native side: the ECU on its own thread behind a JNI bridge (`libsh705x_jni.so`) |
@@ -476,7 +476,8 @@ it, set `breakpoints` and `watch` points and read their hits, see the `registers
 `disassemble`, `read_memory` and `write_memory`, move the engine and its `sensors`
 (`set_engine`, `set_plants`), talk to the ECU as an ELM327 would (`elm`), `read_dtcs`, look
 at the `can_log` and the `interrupts` (with their priority and rate), read RAM `variables`
-by the names of an A2L given to `open`, and `trace_maps` to list the `maps` the firmware
+by the names of an A2L given to `open`, see the `engine_physics` (and feed the ECU its
+temperatures with `set_physics_feed`), and `trace_maps` to list the `maps` the firmware
 reads. Nothing runs between calls, so the same calls give the same answers. On the Astra's
 flash and EEPROM, five seconds of idle on the firmware's torque take 1.2 s; `010C` answers
 `41 0C 0B B8` (750 rpm) and the maps trace sees 590 maps in 100 ms [MED].
@@ -559,6 +560,8 @@ sh705x caldiff --a2l <file.a2l> <a.bin> <b.bin> [--show <object>]
 
 # What the A2L names, and the flash as a picture with its coverage:
 sh705x a2l --a2l <file.a2l> --show coolant
+# ... and an object's values in an image: axes, then a row per point of the second axis
+sh705x a2l --a2l <file.a2l> --show <map name> <flash.bin>
 sh705x flashmap --flash <flash.bin> --a2l <file.a2l> --rpm 800 --boot 100000000 --out map.png
 ```
 
@@ -704,6 +707,41 @@ The plants read the firmware's torque and fuel from its RAM, and each release ke
 elsewhere, so they need a release they know: `NCLSW420AX36` (the car's), `NCLSW440AX39`,
 `NCLNP000AZ03` or `NCLNP030AZ07`. On any other, `plant` says so, the other commands leave
 out what they cannot read, and the turbocharger gives no boost.
+
+### The engine's physics
+
+The firmware works out the fuel, the injection timing and the boost; nothing in the ECU
+says what that does to the engine. `engine::physics` is a model of it, run beside the
+plants wherever they run (the window, the Android app, `plant`, the MCP server and
+`injection-scenarios --physics`):
+
+- one cylinder's closed cycle, degree by degree: the ignition delay (Hardenberg and Hase),
+  the heat release (two Wiebe functions, premixed and diffusion, split as Watson), the heat
+  lost to the walls (Woschni) and the work: peak pressure and where it comes, the steepest
+  rise, the pressure and temperature at the end of compression with no fuel (what the boost
+  and the compression give), CA10/50/90;
+- the turbocharger's power balance: the compressor's work for the boost there is, and the
+  back pressure the turbine needs to give it, with the temperatures before and after it;
+  it says when the exhaust has not got the energy for that boost;
+- the balance: brake torque and power, friction (Chen and Flynn) and pumping, efficiency,
+  g/kWh, lambda, and where the fuel's energy goes;
+- what changes slowly: the coolant (thermostat, radiator, fan), the oil's temperature and
+  pressure (pump, viscosity, relief valve), the turbine housing and the exhaust sensors.
+
+It reads the firmware's own injection timing (`FFFF3974` on AX36 and AX39: raising the four
+base timing maps by 3° raises it by 3° and moves every injector pulse 3°, 200 µs at
+2500 rpm [MED]). Asked to, it feeds the firmware the coolant and the two exhaust
+temperatures it computes, so its protections act on them.
+
+None of it is measured. The A17DTJ's bore, stroke and compression ratio are published; the
+rest (rod, valve events, efficiencies, thermal masses, the oil circuit) is assumed. One
+constant is fitted: the heat the exhaust ports take, so that the temperature after the
+turbine meets the car's first exhaust sensor on average over eight full-load bands from
+1500 to 4500 rpm (each within −66…+50 K) [DER]. The ECU measures no cylinder pressure and
+no oil pressure or temperature (the A17DTJ has an oil level switch). Read it to compare two
+calibrations, not as the engine's own numbers.
+
+![The engine's physics beside the plants](docs/img/gui-console.png)
 
 ### Tests
 

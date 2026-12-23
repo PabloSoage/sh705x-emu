@@ -152,6 +152,9 @@ pub struct Session {
     /// What they gave last, if they are on.
     pub plant: Option<State>,
     plants: Option<Plants>,
+    /// The engine physics with the plants feeds the firmware its coolant and exhaust
+    /// temperature sensors (see [`engine::physics`]).
+    pub physics_feed: bool,
     /// Cycle of the plants' last step.
     plant_cycle: u64,
     /// The maps the firmware reads, while they are traced.
@@ -224,6 +227,7 @@ impl Session {
             plant_mode: PlantMode::Off,
             plant: None,
             plants: None,
+            physics_feed: false,
             plant_cycle,
             maps: None,
             osc: None,
@@ -517,9 +521,30 @@ impl Session {
                 Some(Plants::new(wiring, rpm, Some(c), rest, intake))
             }
         };
+        // The engine's physics runs with the plants: a model of the cylinder, the
+        // turbocharger, the coolant and the oil on what the firmware asks for.
+        let coolant = self.engine.sensor("coolant").unwrap_or(85.0);
+        let ambient = self.engine.sensor("intake").unwrap_or(20.0);
+        if let Some(p) = self.plants.as_mut() {
+            let mut ph = engine::physics::Physics::a17dtj(coolant, ambient);
+            ph.feed = self.physics_feed;
+            p.physics = Some(ph);
+        }
         self.plant = None;
         self.plant_cycle = self.m.cpu.cycles;
         if self.plants.is_none() {
+            self.engine.apply(&mut self.m);
+        }
+    }
+
+    /// Feeds the firmware the coolant and exhaust temperatures the engine's physics
+    /// computes, or gives it back the sensors as set.
+    pub fn set_physics_feed(&mut self, on: bool) {
+        self.physics_feed = on;
+        if let Some(ph) = self.plants.as_mut().and_then(|p| p.physics.as_mut()) {
+            ph.feed = on;
+        }
+        if !on {
             self.engine.apply(&mut self.m);
         }
     }

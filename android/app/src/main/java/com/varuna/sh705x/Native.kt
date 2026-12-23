@@ -43,6 +43,12 @@ object Native {
     /** The plants: [Frame.PLANTS_OFF], [Frame.PLANTS_HELD] or [Frame.PLANTS_TURNING]. */
     external fun plants(mode: Int)
 
+    /** The engine's physics beside the plants, as lines of text; empty with the plants off. */
+    external fun physics(): String
+
+    /** Feeds the firmware the coolant and exhaust temperatures of the engine's physics. */
+    external fun physicsFeed(on: Boolean)
+
     /** All sensors and the speed at once: ignition on and still (false) or idling. */
     external fun preset(idle: Boolean)
 

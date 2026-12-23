@@ -56,6 +56,8 @@ pub enum Cmd {
     Elm(String),
     /// Put the plants around the ECU, or take them away.
     Plants(PlantMode),
+    /// Feed the firmware the temperatures of the engine's physics, or stop.
+    PhysicsFeed(bool),
     /// Trace the maps the firmware reads, or stop.
     TraceMaps(bool),
     /// Watch the pins as waveforms (the oscilloscope), or stop.
@@ -132,6 +134,8 @@ pub struct Snapshot {
     pub known: bool,
     /// What they gave last, if they are on.
     pub plant: Option<State>,
+    /// Whether the engine's physics feeds the firmware its temperatures.
+    pub physics_feed: bool,
     /// Where the drive is, if there is one.
     pub drive: Option<session::drive::Moment>,
     /// The history the engine view draws (the same one in every snapshot).
@@ -256,6 +260,7 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
                 }
                 Cmd::Rpm(r) => ecu.set_rpm(r),
                 Cmd::Plants(mode) => ecu.set_plants(mode),
+                Cmd::PhysicsFeed(on) => ecu.set_physics_feed(on),
                 Cmd::Preset(idle) => ecu.preset(idle),
                 Cmd::Drive(d) => ecu.start_drive(d),
                 Cmd::Memory(a) => mem_addr = a,
@@ -372,6 +377,7 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
                 plant_mode: ecu.plant_mode,
                 known: ecu.software.is_some(),
                 plant: ecu.plant,
+                physics_feed: ecu.physics_feed,
                 drive: ecu.drive(),
                 scope: scope.clone(),
                 variables: variables.clone(),
@@ -411,6 +417,7 @@ pub fn first_snapshot(m: &Machine, engine: &Engine) -> Snapshot {
         plant_mode: PlantMode::Off,
         known: true,
         plant: None,
+        physics_feed: false,
         drive: None,
         scope: Arc::default(),
         variables: Arc::default(),

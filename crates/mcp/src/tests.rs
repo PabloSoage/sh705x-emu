@@ -220,6 +220,15 @@ fn on_a_dump_it_idles_and_answers() {
     let t = ok(&mut s, "maps", json!({ "limit": 5 }));
     assert!(!t.starts_with("0 maps"), "{t}");
     assert!(ok(&mut s, "status", json!({})).contains("native code: no library"));
+    // The engine's physics with the plants: off, it says so; on, it reads the firmware's
+    // injection timing and gives the cylinder and the oil.
+    assert!(tool(&mut s, "engine_physics", json!({})).1);
+    ok(&mut s, "set_plants", json!({ "mode": "held" }));
+    ok(&mut s, "set_physics_feed", json!({ "on": true }));
+    ok(&mut s, "run", json!({ "ms": 300 }));
+    let t = ok(&mut s, "engine_physics", json!({}));
+    assert!(t.contains("the firmware's setpoint") && t.contains("peak pressure"), "{t}");
+    assert!(t.contains("oil") && t.contains("feeding the ECU its temperatures: yes"), "{t}");
 }
 
 #[test]

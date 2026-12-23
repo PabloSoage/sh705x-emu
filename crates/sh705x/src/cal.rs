@@ -46,6 +46,8 @@ pub struct A2lOptions {
     pub a2l: PathBuf,
     /// Text to look for in names and descriptions; none lists counts only.
     pub show: Vec<String>,
+    /// A flash image to print the calibration objects' values from.
+    pub flash: Option<PathBuf>,
 }
 
 pub(crate) fn load(path: &PathBuf) -> Result<Description, String> {
@@ -315,6 +317,7 @@ pub fn caldiff(o: &CaldiffOptions) -> Result<String, String> {
 /// description contains each text asked for.
 pub fn a2l(o: &A2lOptions) -> Result<String, String> {
     let d = load(&o.a2l)?;
+    let image = o.flash.as_ref().map(read).transpose()?;
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -361,9 +364,36 @@ pub fn a2l(o: &A2lOptions) -> Result<String, String> {
                 c.unit,
                 c.description
             );
+            if let Some(img) = &image {
+                if inside(c, img.len()) {
+                    values(&mut out, &c.read(&|x| img[x as usize]));
+                } else {
+                    let _ = writeln!(out, "    (outside the image)");
+                }
+            }
         }
     }
     Ok(out)
+}
+
+/// Prints an object's values: its axes, then its cells, a row per point of the second
+/// axis.
+fn values(out: &mut String, v: &a2l::Values) {
+    for (k, p) in v.axes.iter().enumerate() {
+        let axis = ["x", "y", "z"].get(k).copied().unwrap_or("axis");
+        let cells: Vec<String> = p.iter().map(|x| number(*x)).collect();
+        let _ = writeln!(out, "    {axis}: {}", cells.join(" "));
+    }
+    let nx = v.axes.first().map_or(v.cells.len(), Vec::len).max(1);
+    for (row, r) in v.cells.chunks(nx).enumerate() {
+        let cells: Vec<String> = r.iter().map(|x| number(*x)).collect();
+        let label = v
+            .axes
+            .get(1)
+            .and_then(|y| y.get(row))
+            .map_or_else(|| format!("{row}"), |y| number(*y));
+        let _ = writeln!(out, "    [{label}] {}", cells.join(" "));
+    }
 }
 
 /// Options of `flashmap`.
@@ -474,6 +504,11 @@ mod tests {
             (Some("a.bin"), Some("b.bin"), 1)
         );
         assert!(parse(&args("caldiff --a2l x.a2l a.bin")).is_err());
+        let Ok(Command::A2l(o)) = parse(&args("a2l --a2l x.a2l --show K f.bin")) else {
+            panic!("a2l")
+        };
+        assert_eq!(o.flash.as_deref().and_then(|p| p.to_str()), Some("f.bin"));
+        assert!(parse(&args("a2l --a2l x.a2l f.bin g.bin")).is_err());
         assert!(matches!(
             parse(&args("flashmap --flash f.bin --out m.png --boot 0")),
             Ok(Command::Flashmap(FlashmapOptions {
