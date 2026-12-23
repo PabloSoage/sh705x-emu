@@ -227,8 +227,14 @@ fn on_a_dump_it_idles_and_answers() {
     ok(&mut s, "set_physics_feed", json!({ "on": true }));
     ok(&mut s, "run", json!({ "ms": 300 }));
     let t = ok(&mut s, "engine_physics", json!({}));
-    assert!(t.contains("the firmware's setpoint") && t.contains("peak pressure"), "{t}");
-    assert!(t.contains("oil") && t.contains("feeding the ECU its temperatures: yes"), "{t}");
+    assert!(
+        t.contains("the firmware's setpoint") && t.contains("peak pressure"),
+        "{t}"
+    );
+    assert!(
+        t.contains("oil") && t.contains("feeding the ECU its temperatures: yes"),
+        "{t}"
+    );
 }
 
 #[test]
