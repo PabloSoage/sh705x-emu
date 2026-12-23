@@ -30,6 +30,7 @@ Usage:
                                [--sensor <key=value>]... [--watch <hex RAM address>[:u8]]...
                                [--follow <t,rpm,kmh.csv>] [--every <ms, 100>]
   All four also take [--eeprom <8 KB dump>] [--can <ID:DATA@MS>]... [--aot <library>]
+                    [--sensor <key=value>]... (e.g. --sensor baro=80 for altitude)
 
 accel plays a pedal against time (CSV with a header, t in s and pedal travel in %) with
 the engine free in gear: its speed comes from the firmware's net torque and the car's load,
@@ -89,7 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         opts.millis = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(450);
                         i += 2;
                     }
-                    name @ ("--eeprom" | "--can" | "--aot") => {
+                    name @ ("--eeprom" | "--can" | "--aot" | "--sensor") => {
                         opts.car
                             .option(name, args.get(i + 1).map_or("", |s| s.as_str()))?;
                         i += 2;
@@ -117,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         i += 2;
                     }
-                    name @ ("--eeprom" | "--can" | "--aot") => {
+                    name @ ("--eeprom" | "--can" | "--aot" | "--sensor") => {
                         car.option(name, args.get(i + 1).map_or("", |s| s.as_str()))?;
                         i += 2;
                     }
@@ -177,7 +178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .unwrap_or(4200.0);
                         i += 2;
                     }
-                    name @ ("--eeprom" | "--can" | "--aot") => {
+                    name @ ("--eeprom" | "--can" | "--aot" | "--sensor") => {
                         opts.car
                             .option(name, args.get(i + 1).map_or("", |s| s.as_str()))?;
                         i += 2;

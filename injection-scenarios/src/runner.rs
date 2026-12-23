@@ -147,19 +147,33 @@ pub struct CarInputs {
     /// Not an input of the car: the native library (`sh705x aot-compile`) to run the
     /// firmware with, carried here because every command takes these options.
     pub aot: Option<String>,
+    /// Sensors read other than at their warm defaults, `key=value` in physical units
+    /// (engine::sensors), e.g. `baro=80` for altitude.
+    pub sensors: Vec<String>,
 }
 
 impl CarInputs {
-    /// Takes `--eeprom <path>`, `--can <ID:DATA@MS>` and `--aot <library>`; false for any
-    /// other option.
+    /// Takes `--eeprom <path>`, `--can <ID:DATA@MS>`, `--aot <library>` and
+    /// `--sensor <key=value>`; false for any other option.
     pub fn option(&mut self, name: &str, value: &str) -> Result<bool, String> {
         match name {
             "--eeprom" => self.eeprom = Some(value.to_string()),
             "--can" => self.can.push(engine::bus::parse_periodic(value)?),
             "--aot" => self.aot = Some(value.to_string()),
+            "--sensor" => {
+                engine::sensors::parse(value)?;
+                self.sensors.push(value.to_string());
+            }
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Sets the sensors given with `--sensor` over `s`, and returns the manifold pressure
+    /// with no boost: the barometer if one was given, else the 100 kPa the plants have
+    /// always rested at.
+    pub fn sensors(&self, s: &mut Sensors) -> Result<f64, String> {
+        sensors_over(&self.sensors, s)
     }
 
     /// Gives `m` the native library, if there is one. Same results as without it, faster.
@@ -195,6 +209,19 @@ impl CarInputs {
         ])));
         Ok(())
     }
+}
+
+/// Sets each `key=value` of `given` over `s`; returns the barometer given, or 100 kPa.
+pub fn sensors_over(given: &[String], s: &mut Sensors) -> Result<f64, String> {
+    let mut rest = 100.0;
+    for kv in given {
+        let (k, v) = engine::sensors::parse(kv)?;
+        s.set(k, v)?;
+        if k == "baro" {
+            rest = v;
+        }
+    }
+    Ok(rest)
 }
 
 /// Options for configuring an ECU scenario run.
@@ -236,6 +263,7 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
     let (s1, s2) = pedal_sensors(opts.pedal_pct);
     s.set("pedal1", s1)?;
     s.set("pedal2", s2)?;
+    let rest_kpa = opts.car.sensors(&mut s)?;
 
     for (c, v) in s.codes() {
         chip.adc.input[c] = v;
@@ -266,7 +294,7 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
         rail_asked_at: Some(addrs.rail_pressure_desired),
         ..ASTRA
     };
-    let mut plants = Plants::new(wiring, opts.rpm, None, 100.0, 30.0);
+    let mut plants = Plants::new(wiring, opts.rpm, None, rest_kpa, 30.0);
 
     let mut last_vgt = 0.0;
     let mut last_scv_ma = 0.0;

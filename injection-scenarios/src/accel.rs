@@ -165,10 +165,8 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
     chip.adc.input[IGNITION.0] = IGNITION.1;
     let mut sensors = Sensors::idle();
     sensors.set("intake", o.intake_c)?;
-    for kv in &o.sensors {
-        let (k, v) = engine::sensors::parse(kv)?;
-        sensors.set(k, v)?;
-    }
+    let given: Vec<String> = o.sensors.iter().chain(&o.car.sensors).cloned().collect();
+    let rest_kpa = crate::runner::sensors_over(&given, &mut sensors)?;
     for (c, v) in sensors.codes() {
         chip.adc.input[c] = v;
     }
@@ -216,7 +214,7 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
         rail_asked_at: Some(addrs.rail_pressure_desired),
         ..ASTRA
     };
-    let mut plants = Plants::new(wiring, rpm0, Some(Crank::new(rpm0)), 100.0, o.intake_c);
+    let mut plants = Plants::new(wiring, rpm0, Some(Crank::new(rpm0)), rest_kpa, o.intake_c);
     if o.follow.is_none() {
         plants.vehicle = Some(vehicle);
         plants.road = Some(road.clone());

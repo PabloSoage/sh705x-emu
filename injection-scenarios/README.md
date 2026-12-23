@@ -69,6 +69,13 @@ codes to set, so there the two change the torque by 10.5 N·m at most (a full-pe
 firmware's torque, for transients with the clutch or a gear change, which the drive train
 model does not cover; `--every MS` sets the output step (100 ms).
 
+Every command takes `--sensor key=value` (physical units, the keys of `engine::sensors`)
+for a sensor read other than at its warm default. `--sensor baro=70` puts the car at
+altitude: the barometer reads 70 kPa and the manifold rests there with no boost (by default
+the barometer reads 98 kPa and the manifold rests at 100). On AX36NCLSW420 at full pedal in
+4th, 2200–3000 rpm, that takes the torque from 209–233 N·m down to 181–190 N·m and the
+boost setpoint from 201–229 kPa to 140–152 kPa [MED].
+
 Every command takes `--aot <library>`: the firmware run natively, from a library that
 `sh705x aot-compile` built for the same flash (see `crates/aot`). The output is the same as
 without it, to the last digit; long runs (`accel`, a whole `grid`) take less time.
