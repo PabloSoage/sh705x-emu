@@ -728,10 +728,20 @@ plants wherever they run (the window, the Android app, `plant`, the MCP server a
 - what changes slowly: the coolant (thermostat, radiator, fan), the oil's temperature and
   pressure (pump, viscosity, relief valve), the turbine housing and the exhaust sensors.
 
-It reads the firmware's own injection timing (`FFFF3974` on AX36 and AX39: raising the four
-base timing maps by 3° raises it by 3° and moves every injector pulse 3°, 200 µs at
-2500 rpm [MED]). Asked to, it feeds the firmware the coolant and the two exhaust
-temperatures it computes, so its protections act on them.
+It reads the firmware's own injection timing: `FFFF3974` on AX36 and AX39, where raising
+the four base timing maps by 3° raises it by 3° and moves every injector pulse 3°, 200 µs
+at 2500 rpm [MED]; `FFFF3B24` on AZ03 and `FFFF3B20` on AZ07, stored by the same function
+instruction for instruction [DER]. The electrical pulse leads that timing by more crank
+degrees the faster the engine turns (about 12° more at 4000 rpm than at 1000), as a fixed
+injector delay of some 0.6 ms would [DER]; the model takes the timing asked for as the start
+of injection.
+
+Asked to, it feeds the firmware the coolant and the two exhaust temperatures it computes,
+so its protections act on them. With the exhaust protection's axis lowered by 200 °C in a
+copy of the flash, 40 s held at 3800 rpm and full pedal: fed, the firmware's factor falls to
+0.69 and its fuel limit from 51.0 to 35.2 mm³, and the exhaust settles at 462 °C; not fed,
+nothing moves [MED]. On the original calibration the threshold (640 °C) is not reached in
+this build at full pedal without the car's own frames, which halve the pedal.
 
 None of it is measured. The A17DTJ's bore, stroke and compression ratio are published; the
 rest (rod, valve events, efficiencies, thermal masses, the oil circuit) is assumed. One

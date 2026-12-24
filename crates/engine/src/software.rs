@@ -37,13 +37,15 @@ pub struct Ram {
     pub scv_command: u32,
     /// The VGT command, % (0x2041).
     pub vgt_command: u32,
-    /// The main injection timing it asks for, degrees before TDC, where found: AX36 and AX39
-    /// only. The function at 0x6B818 sums the base timing (four maps by speed and fuel,
+    /// The main injection timing it asks for, degrees before TDC. On AX36 (and AX39, the
+    /// same layout) the function at 0x6B818 sums the base timing (four maps by speed and fuel,
     /// blended by the coolant, 0x48004) and six corrections, limits it to −45…20°, and
     /// stores it here; in one mode (FFFF18F0 at 300 or more) it takes another chain's value
     /// instead [DER]. Raising the four base maps by 3° raises this by 3° and moves every
     /// injector pulse 3° earlier (200 µs at 2500 rpm); raising the map of that other chain
-    /// moves neither at full load [MED].
+    /// moves neither at full load [MED]. AZ03 and AZ07 have the same function, instruction
+    /// for instruction, at 0x6CCE8 and 0x6BF3C, storing at FFFF3B24 and FFFF3B20 [DER]; at
+    /// full pedal in 4th at 2700 rpm they ask for 6.3° and 4.1° [MED].
     pub soi_asked: Option<u32>,
 }
 
@@ -81,7 +83,7 @@ pub const KNOWN: &[Software] = &[
             rail_asked: 0xFFFE_FAB8,
             scv_command: 0xFFFE_FB54,
             vgt_command: 0xFFFE_FF7C,
-            soi_asked: None,
+            soi_asked: Some(0xFFFF_3B24),
         },
     },
     Software {
@@ -97,7 +99,7 @@ pub const KNOWN: &[Software] = &[
             rail_asked: 0xFFFE_FAB8,
             scv_command: 0xFFFE_FB54,
             vgt_command: 0xFFFE_FF78,
-            soi_asked: None,
+            soi_asked: Some(0xFFFF_3B20),
         },
     },
 ];
