@@ -276,6 +276,10 @@ pub struct Plants {
     egr_in: &'static Input,
     boost_in: &'static Input,
     rail_in: &'static Input,
+    dpf_in: &'static Input,
+    /// The last code given to the filter's sensor. While the input still holds it, the
+    /// plants drive it; a value set by hand stays.
+    dpf_code: u16,
 }
 
 impl Plants {
@@ -314,6 +318,8 @@ impl Plants {
             egr_in: input("egr").expect("egr curve"),
             boost_in: input("boost").expect("boost curve"),
             rail_in: input("rail").expect("rail curve"),
+            dpf_in: input("dpf").expect("dpf curve"),
+            dpf_code: input("dpf").expect("dpf curve").code(0.0),
         }
     }
 
@@ -382,6 +388,11 @@ impl Plants {
         } else {
             0.0
         };
+        let dpf = &mut m.chip.adc.input[self.dpf_in.channel];
+        if *dpf == self.dpf_code {
+            *dpf = self.dpf_in.code(crate::dpf::drop_kpa(maf));
+            self.dpf_code = *dpf;
+        }
         if self.physics.is_some() && self.injector.is_none() {
             // Once: the descriptor is the release's, so it reads or it never will.
             self.injector = w.injection_time_at.and_then(|at| Injector::read(m, at));

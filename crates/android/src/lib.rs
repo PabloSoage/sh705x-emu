@@ -134,6 +134,26 @@ pub struct Status {
     pub drive: Option<(f64, f64)>,
     /// The engine's physics as text (see [`engine::physics::report`]), with the plants on.
     pub physics: Vec<String>,
+    /// The last cycle's cylinder pressure (see [`curve_text`]); empty with the plants off.
+    pub curve: String,
+}
+
+/// A cycle's cylinder pressure for the app: peak bar, peak degree, the first point's degree
+/// and the degrees between points, then the pressures, all separated by spaces.
+pub fn curve_text(c: &engine::physics::Cycle) -> String {
+    use std::fmt::Write;
+    let t = &c.trace;
+    let mut s = format!(
+        "{:.1} {:.1} {} {}",
+        c.peak_bar,
+        c.peak_deg,
+        t.from_deg,
+        engine::physics::TRACE_DEG
+    );
+    for (_, bar) in t.points() {
+        let _ = write!(s, " {bar:.1}");
+    }
+    s
 }
 
 /// Numbers before the columns in a [`Live::frame`].
@@ -505,6 +525,12 @@ fn run(
                 adc: m.chip.adc.input,
                 flat_out,
                 drive: ecu.drive().map(|d| (d.t, d.seconds)),
+                curve: ecu
+                    .plant
+                    .as_ref()
+                    .and_then(|p| p.physics.as_ref())
+                    .map(|s| curve_text(&s.cycle))
+                    .unwrap_or_default(),
                 physics: ecu
                     .plant
                     .as_ref()

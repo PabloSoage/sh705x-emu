@@ -25,6 +25,8 @@
     <string name="speed">Speed</string>
     <string name="real_time">Real time</string>
     <string name="physics_title">Engine physics (a model, not measured)</string>
+    <string name="physics_curve">Cylinder pressure, last cycle</string>
+    <string name="physics_tdc">TDC</string>
     <string name="physics_feed">Feed the ECU its coolant and exhaust temperatures</string>
     <string name="physics_shaft">Boost from the turbocharger\'s own shaft</string>
     <string name="plants">Plants</string>

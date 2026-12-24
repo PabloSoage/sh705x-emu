@@ -228,6 +228,21 @@ pub extern "system" fn Java_com_varuna_sh705x_Native_physics<'l>(
     })
 }
 
+/// The last cycle's cylinder pressure, as [`crate::curve_text`] writes it; empty with the
+/// plants off.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_physicsCurve<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+) -> jstring {
+    string(&mut env, |_| {
+        Ok(lock(&LIVE)
+            .as_ref()
+            .map(|l| l.status().curve)
+            .unwrap_or_default())
+    })
+}
+
 /// Takes the boost from the turbocharger's own shaft, with its inertia, or from the car's
 /// readings again.
 #[unsafe(no_mangle)]

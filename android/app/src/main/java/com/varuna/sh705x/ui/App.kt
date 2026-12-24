@@ -301,11 +301,13 @@ private fun Load(
 @Composable
 private fun Physics() {
     var lines by remember { mutableStateOf("") }
+    var curve by remember { mutableStateOf(emptyList<Float>()) }
     var feed by rememberSaveable { mutableStateOf(false) }
     var shaft by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         while (true) {
             lines = Native.physics()
+            curve = Native.physicsCurve().split(' ').mapNotNull { it.toFloatOrNull() }
             delay(500)
         }
     }
@@ -326,6 +328,7 @@ private fun Physics() {
                 })
                 Text(stringResource(R.string.physics_shaft), style = MaterialTheme.typography.bodySmall)
             }
+            PressureCurve(curve, stringResource(R.string.physics_curve), stringResource(R.string.physics_tdc))
             Text(lines, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
         }
     }

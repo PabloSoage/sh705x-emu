@@ -25,6 +25,8 @@
     <string name="speed">Velocidad</string>
     <string name="real_time">Tiempo real</string>
     <string name="physics_title">Física del motor (un modelo, sin medir)</string>
+    <string name="physics_curve">Presión en el cilindro, último ciclo</string>
+    <string name="physics_tdc">PMS</string>
     <string name="physics_feed">Dar a la ECU su refrigerante y sus temperaturas de escape</string>
     <string name="physics_shaft">Soplado del propio eje del turbo</string>
     <string name="plants">Plantas</string>

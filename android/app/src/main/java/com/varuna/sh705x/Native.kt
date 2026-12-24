@@ -46,6 +46,12 @@ object Native {
     /** The engine's physics beside the plants, as lines of text; empty with the plants off. */
     external fun physics(): String
 
+    /**
+     * The last cycle's cylinder pressure: peak bar, peak degree, first degree, degrees between
+     * points and then the pressures, separated by spaces; empty with the plants off.
+     */
+    external fun physicsCurve(): String
+
     /** Feeds the firmware the coolant and exhaust temperatures of the engine's physics. */
     external fun physicsFeed(on: Boolean)
 

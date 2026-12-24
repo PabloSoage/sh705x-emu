@@ -267,7 +267,9 @@ sh705x-gui --flash <flash.bin> --plants torque --slow-at 1140 --speed 0.01 --cha
 
 In the engine panel, "Plants" puts the plants around the ECU: "Held" closes the SCV,
 EGR, fresh air and turbocharger loops at the speed set there; "On its torque" also lets
-the engine turn on the firmware's torque, as `sh705x plant` does.
+the engine turn on the firmware's torque, as `sh705x plant` does. The plants also give the
+particulate filter's pressure drop by the air through it, as the car reads it [MED], unless
+that sensor is set by hand.
 
 To watch it act step by step: pause, then "Step 1" runs one instruction, "Next tooth"
 turns the crankshaft to its next tooth position (6°) and "Next edge" to the next edge on
@@ -720,7 +722,7 @@ plants wherever they run (the window, the Android app, `plant`, the MCP server a
   summed as Livengood and Wu), the heat release (two Wiebe functions, premixed and diffusion, split as Watson), the heat
   lost to the walls (Woschni) and the work: peak pressure and where it comes, the steepest
   rise, the pressure and temperature at the end of compression with no fuel (what the boost
-  and the compression give), CA10/50/90, and the pressure curve, which the window draws.
+  and the compression give), CA10/50/90, and the pressure curve, which the window and the app draw.
   Where the injectors fire, each pilot burns on its own: where it comes is read from the
   injector's pulses and its fuel from the firmware's own map of injection time;
 - the turbocharger's power balance: the compressor's work for the boost there is, and the
@@ -750,8 +752,10 @@ Asked to, it feeds the firmware the coolant and the two exhaust temperatures it 
 so its protections act on them. With the exhaust protection's axis lowered by 200 °C in a
 copy of the flash, 40 s held at 3800 rpm and full pedal: fed, the firmware's factor falls to
 0.69 and its fuel limit from 51.0 to 35.2 mm³, and the exhaust settles at 462 °C; not fed,
-nothing moves [MED]. On the original calibration the threshold (640 °C) is not reached in
-this build at full pedal without the car's own frames, which halve the pedal.
+nothing moves [MED]. The original calibration does not get that far: with the car's EEPROM
+and its frames, 60 s of full pedal held at 3000, 3400, 3800 and 4200 rpm in air at 20 and
+40 °C leave the factor at 1.000. The hottest case settles at 548 °C on the first sensor, 92
+under the 640 °C where the limit starts [MED in the emulator, on a modelled temperature].
 
 None of it is measured. The A17DTJ's bore, stroke and compression ratio are published; the
 rest (rod, valve events, efficiencies, thermal masses, the oil circuit) is assumed. One

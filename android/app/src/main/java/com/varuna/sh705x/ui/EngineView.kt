@@ -228,6 +228,39 @@ fun Strip(
     }
 }
 
+/** The cylinder pressure of the last cycle against the crank ([Native.physicsCurve]), its peak marked. */
+@Composable
+fun PressureCurve(curve: List<Float>, title: String, tdc: String) {
+    if (curve.size < 6) return
+    val tm = rememberTextMeasurer()
+    val (peakBar, peakDeg, from, step) = curve
+    val points = curve.size - 4
+    Canvas(Modifier.fillMaxWidth().height(110.dp)) {
+        drawRect(PlotBack)
+        val top = maxOf(peakBar * 1.15f, 10f)
+        val span = (points - 1) * step
+        fun at(deg: Float, bar: Float) =
+            Offset((deg - from) / span * size.width, size.height - bar / top * size.height)
+        val centre = at(0f, 0f).x
+        drawLine(Line, Offset(centre, 0f), Offset(centre, size.height), 1f)
+        for (k in 1 until points) {
+            drawLine(
+                TRACE_COLOURS[0],
+                at(from + (k - 1) * step, curve[k + 3]),
+                at(from + k * step, curve[k + 4]),
+                2f,
+            )
+        }
+        drawCircle(TRACE_COLOURS[1], 5f, at(peakDeg, peakBar))
+        val style = TextStyle(color = Line, fontSize = 9.sp)
+        drawText(textMeasurer = tm, text = title, topLeft = Offset(4f, 2f), style = style)
+        val peak = tm.measure("%.0f bar, %.0f°".format(peakBar, peakDeg), style)
+        drawText(peak, topLeft = Offset(size.width - peak.size.width - 4f, 2f))
+        val mark = tm.measure(tdc, style)
+        drawText(mark, topLeft = Offset(centre - mark.size.width - 4f, size.height - mark.size.height - 2f))
+    }
+}
+
 /**
  * The crank and cam signals, rebuilt from the crank angle of each column, and the one-shot
  * pulses of the ATU-II's channel 8, where the injectors are (TO8I–L).
