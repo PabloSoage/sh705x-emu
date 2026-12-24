@@ -80,9 +80,13 @@ boost setpoint from 201–229 kPa to 140–152 kPa [MED].
 `scenario` the whole of it, `dyno` a second table (the firmware's injection timing, peak
 cylinder pressure, CA50, the temperature before the turbine and what the first exhaust
 sensor reads, back pressure, lambda, g/kWh, efficiency, the model's torque against the
-firmware's, the air after the compressor), `accel` thirteen more columns.
+firmware's, the air after the compressor), `accel` sixteen more columns.
 `--feed-sensors` also feeds the firmware the coolant and exhaust temperatures it computes;
-`--ambient <°C>` sets the air outside (20). In `scenario`, `grid` and `dyno` a point is
+`--ambient <°C>` sets the air outside (20), and `--engine-physics <name=value,...>` the
+model's constants; `shaft=1` takes the boost from the turbocharger's own shaft. `accel --at
+<s>:<key>=<value>` changes a sensor on the way, or a constant (`<s>:physics:<name>=<value>`):
+at 1750 rpm and full pedal, `--at 2:baro=75` takes the firmware from 61 to 36 mm³ within
+1.5 s [MED]. In `scenario`, `grid` and `dyno` a point is
 held, so the exhaust sensors and the turbine housing are where it takes them; in `accel`
 they follow with their lags. Where the injectors fire (not in this public build), `scenario`
 also gives each one's main pulse in crank degrees.

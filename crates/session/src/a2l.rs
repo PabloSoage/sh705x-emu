@@ -241,6 +241,41 @@ impl Datatype {
             Self::F64 => f64::from_bits(v),
         }
     }
+
+    /// The bytes that store `raw`, most significant first if `big`: rounded to an integer
+    /// for the integer types, and an error if it does not fit.
+    pub fn encode(self, raw: f64, big: bool) -> Result<Vec<u8>, String> {
+        if !raw.is_finite() {
+            return Err("not a number".into());
+        }
+        let int = |lo: f64, hi: f64| -> Result<u64, String> {
+            let r = raw.round();
+            if r < lo || r > hi {
+                Err(format!("raw {r} is out of {lo}..{hi}"))
+            } else {
+                Ok(r as i64 as u64)
+            }
+        };
+        let v: u64 = match self {
+            Self::U8 => int(0.0, 255.0)?,
+            Self::I8 => int(-128.0, 127.0)? & 0xFF,
+            Self::U16 => int(0.0, 65535.0)?,
+            Self::I16 => int(-32768.0, 32767.0)? & 0xFFFF,
+            Self::U32 => int(0.0, 4294967295.0)?,
+            Self::I32 => int(-2147483648.0, 2147483647.0)? & 0xFFFF_FFFF,
+            Self::U64 => int(0.0, 1.8e19)?,
+            Self::I64 => int(-9.2e18, 9.2e18)?,
+            Self::F32 => (raw as f32).to_bits() as u64,
+            Self::F64 => raw.to_bits(),
+        };
+        let n = self.bytes() as usize;
+        let be: Vec<u8> = (0..n).map(|k| (v >> (8 * (n - 1 - k))) as u8).collect();
+        Ok(if big {
+            be
+        } else {
+            be.into_iter().rev().collect()
+        })
+    }
 }
 
 /// How a raw value becomes a physical one.
@@ -304,6 +339,50 @@ impl Conversion {
                     }
                 }
                 points.last().map_or(raw, |p| p.1)
+            }
+        }
+    }
+
+    /// The raw value that gives `physical`: the inverse of [`Conversion::physical`] (for a
+    /// table, interpolated back between its points; NaN outside them or where it has none).
+    pub fn raw(&self, physical: f64) -> f64 {
+        match self {
+            Self::Identity => physical,
+            Self::Linear { a, b } => {
+                if *a == 0.0 {
+                    f64::NAN
+                } else {
+                    (physical - b) / a
+                }
+            }
+            Self::Rational([a, b, c, d, e, f]) => {
+                if *a == 0.0 && *d == 0.0 {
+                    let den = e * physical + f;
+                    if den == 0.0 {
+                        f64::NAN
+                    } else {
+                        (b * physical + c) / den
+                    }
+                } else {
+                    f64::NAN
+                }
+            }
+            Self::Table { points, .. } => {
+                for w in points.windows(2) {
+                    let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+                    let (lo, hi) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+                    if (lo..=hi).contains(&physical) {
+                        return if y1 == y0 {
+                            x0
+                        } else {
+                            x0 + (x1 - x0) * (physical - y0) / (y1 - y0)
+                        };
+                    }
+                }
+                points
+                    .iter()
+                    .find(|p| p.1 == physical)
+                    .map_or(f64::NAN, |p| p.0)
             }
         }
     }
@@ -447,6 +526,41 @@ impl Characteristic {
             }
         }
         out
+    }
+
+    /// Where the cell at `x` along the first axis and `y` along the second is stored, if
+    /// there is such a cell.
+    pub fn cell_address(&self, x: usize, y: usize) -> Option<u32> {
+        let n = self.cells();
+        let nx = self.axes.first().map_or(n, |a| a.count.max(1));
+        let ny = self.axes.get(1).map_or(1, |a| a.count.max(1));
+        if x >= nx || y >= ny || y * nx + x >= n {
+            return None;
+        }
+        let s = if self.column_dir && self.axes.len() >= 2 {
+            x * ny + y
+        } else {
+            y * nx + x
+        };
+        Some(self.values_at + s as u32 * self.datatype.bytes())
+    }
+
+    /// The bytes that store `physical` in one of its cells, and the value they give back
+    /// (rounded to what the cell can hold).
+    pub fn encode(&self, physical: f64) -> Result<(Vec<u8>, f64), String> {
+        let raw = self.conversion.raw(physical);
+        if !raw.is_finite() {
+            return Err(format!(
+                "{physical} has no raw value in {}'s conversion",
+                self.name
+            ));
+        }
+        let bytes = self.datatype.encode(raw, self.big_endian)?;
+        let read = |a: u32| bytes[a as usize];
+        let back = self
+            .conversion
+            .physical(self.datatype.read(&read, 0, self.big_endian));
+        Ok((bytes, back))
     }
 
     /// Its values in the image `read` reads.
@@ -911,6 +1025,58 @@ pub fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cell_is_written_back_where_it_is_read() {
+        for column_dir in [false, true] {
+            let c = Characteristic {
+                name: "K".into(),
+                description: String::new(),
+                kind: Kind::Map,
+                address: 0,
+                values_at: 0x10,
+                datatype: Datatype::I16,
+                conversion: Conversion::Linear { a: 0.5, b: -10.0 },
+                unit: String::new(),
+                axes: vec![
+                    Axis {
+                        count: 3,
+                        points: Points::Index,
+                        conversion: Conversion::Identity,
+                        unit: String::new(),
+                    },
+                    Axis {
+                        count: 2,
+                        points: Points::Index,
+                        conversion: Conversion::Identity,
+                        unit: String::new(),
+                    },
+                ],
+                column_dir,
+                count: 0,
+                big_endian: true,
+            };
+            let mut img = [0u8; 0x20];
+            let (bytes, back) = c.encode(-12.2).unwrap();
+            assert_eq!(back, -12.0); // the nearest a cell holds: raw -4
+            let at = c.cell_address(2, 1).unwrap() as usize;
+            img[at..at + 2].copy_from_slice(&bytes);
+            let v = c.read(&|a| img[a as usize]);
+            assert_eq!(v.cells[5], -12.0);
+            assert_eq!(v.cells.iter().filter(|&&x| x == -10.0).count(), 5);
+            assert!(c.cell_address(3, 0).is_none());
+        }
+        assert!(Datatype::U8.encode(300.0, true).is_err());
+        assert_eq!(
+            Datatype::U16.encode(0x1234 as f64, false).unwrap(),
+            vec![0x34, 0x12]
+        );
+        let t = Conversion::Table {
+            points: vec![(0.0, 10.0), (10.0, 30.0)],
+            interpolate: true,
+        };
+        assert_eq!(t.raw(20.0), 5.0);
+    }
 
     const A2L: &str = r#"
 ASAP2_VERSION 1 61

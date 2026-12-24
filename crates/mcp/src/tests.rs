@@ -220,15 +220,33 @@ fn on_a_dump_it_idles_and_answers() {
     let t = ok(&mut s, "maps", json!({ "limit": 5 }));
     assert!(!t.starts_with("0 maps"), "{t}");
     assert!(ok(&mut s, "status", json!({})).contains("native code: no library"));
+    // The codes' tests, traced with the maps.
+    let t = ok(&mut s, "faults", json!({ "limit": 3 }));
+    assert!(t.contains("tested live") && t.lines().count() <= 5, "{t}");
     // The engine's physics with the plants: off, it says so; on, it reads the firmware's
     // injection timing and gives the cylinder and the oil.
     assert!(tool(&mut s, "engine_physics", json!({})).1);
     ok(&mut s, "set_plants", json!({ "mode": "held" }));
     ok(&mut s, "set_physics_feed", json!({ "on": true }));
+    ok(
+        &mut s,
+        "set_engine_physics",
+        json!({ "constants": "compression=16,shaft=1" }),
+    );
+    assert!(
+        tool(
+            &mut s,
+            "set_engine_physics",
+            json!({ "constants": "bore=1" })
+        )
+        .1
+    );
     ok(&mut s, "run", json!({ "ms": 300 }));
     let t = ok(&mut s, "engine_physics", json!({}));
     assert!(
-        t.contains("the firmware's setpoint") && t.contains("peak pressure"),
+        t.contains("the firmware's setpoint")
+            && t.contains("peak pressure")
+            && t.contains("highest so far"),
         "{t}"
     );
     assert!(
@@ -261,6 +279,52 @@ fn variables_read_by_their_a2l_names() {
     ok(&mut s, "run", json!({ "ms": 30 }));
     let t = ok(&mut s, "interrupts", json!({}));
     assert!(t.contains("none taken") || t.contains("level"), "{t}");
+    let _ = std::fs::remove_file(f);
+    let _ = std::fs::remove_file(a2l);
+}
+
+/// A calibration object read by its A2L name, one cell changed in the emulated flash and
+/// read back; and faults asks for the maps trace first.
+#[test]
+fn calibration_reads_and_writes_by_name() {
+    // A 2 × 2 map of big-endian words at 0x80000: 10, 20, 30, 40.
+    let f = synthetic_with(
+        &[0x7101, 0xAFFD, 0x0009],
+        &[(0x80000, 0x000A_0014), (0x80004, 0x001E_0028)],
+    );
+    let a2l = f.with_extension("a2l");
+    std::fs::write(
+        &a2l,
+        "/begin MOD_COMMON \"\" BYTE_ORDER MSB_FIRST /end MOD_COMMON
+         /begin COMPU_METHOD CM \"\" LINEAR \"%6.1\" \"Nm\" COEFFS_LINEAR 0.5 0 /end COMPU_METHOD
+         /begin RECORD_LAYOUT RL FNC_VALUES 1 UWORD ROW_DIR DIRECT /end RECORD_LAYOUT
+         /begin CHARACTERISTIC K_map \"a map\" MAP 0x80000 RL 0 CM 0 100
+           /begin AXIS_DESCR FIX_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 2 0 1 FIX_AXIS_PAR 0 1 2 /end AXIS_DESCR
+           /begin AXIS_DESCR FIX_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 2 0 1 FIX_AXIS_PAR 0 1 2 /end AXIS_DESCR
+         /end CHARACTERISTIC",
+    )
+    .unwrap();
+    let mut s = Server::default();
+    ok(&mut s, "open", json!({ "flash": f, "a2l": a2l }));
+    let t = ok(&mut s, "calibration", json!({ "name": "K_map" }));
+    assert!(t.contains("[0] 5 10") && t.contains("[1] 15 20"), "{t}");
+    let t = ok(
+        &mut s,
+        "set_calibration",
+        json!({ "name": "map", "x": 1, "y": 1, "value": 33.2 }),
+    );
+    assert!(t.contains("20 -> 33"), "{t}");
+    let t = ok(&mut s, "calibration", json!({ "name": "K_map" }));
+    assert!(t.contains("[1] 15 33"), "{t}");
+    assert!(
+        tool(
+            &mut s,
+            "set_calibration",
+            json!({ "name": "K_map", "x": 2, "value": 1 })
+        )
+        .1
+    );
+    assert!(tool(&mut s, "faults", json!({})).1);
     let _ = std::fs::remove_file(f);
     let _ = std::fs::remove_file(a2l);
 }

@@ -194,6 +194,9 @@ pub struct CarInputs {
     pub feed: bool,
     /// Ambient air for the physics, °C (`--ambient`, 20 by default).
     pub ambient_c: Option<f64>,
+    /// Constants of the physics, `name=value,...` (`--engine-physics`; implies
+    /// `--physics`).
+    pub constants: String,
 }
 
 impl CarInputs {
@@ -223,7 +226,7 @@ impl CarInputs {
     /// The physics to run, if asked for: the A17DTJ at the coolant given with `--sensor`
     /// (85 °C by default) in air at `--ambient`.
     pub fn physics(&self) -> Option<Physics> {
-        if !(self.physics || self.feed) {
+        if !(self.physics || self.feed || !self.constants.is_empty()) {
             return None;
         }
         let coolant = self
@@ -236,6 +239,8 @@ impl CarInputs {
             .unwrap_or(85.0);
         let mut p = Physics::a17dtj(coolant, self.ambient_c.unwrap_or(20.0));
         p.feed = self.feed;
+        p.set_all(&self.constants)
+            .expect("checked when the options were read");
         Some(p)
     }
 
@@ -356,6 +361,7 @@ pub fn run_scenario(opts: &ScenarioOptions) -> Result<ScenarioResult, String> {
         quantity_at: Some(addrs.fuel_requested),
         rail_asked_at: Some(addrs.rail_pressure_desired),
         soi_asked_at: engine::software::identify(&bytes).and_then(|s| s.ram.soi_asked),
+        injection_time_at: engine::software::identify(&bytes).map(|s| s.injection_time),
         ..ASTRA
     };
     let mut plants = Plants::new(wiring, opts.rpm, None, rest_kpa, 30.0);

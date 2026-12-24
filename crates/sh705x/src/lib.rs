@@ -64,6 +64,7 @@ usage: sh705x info  --flash <flash.bin> [--eeprom <eeprom.bin>]
                     [--millis <ms>] [--step <ms>] [--sensor <key=value>]...
        sh705x plant --flash <flash.bin> [--eeprom <eeprom.bin>] [--rpm <rpm>] [--millis <ms>]
                     [--step-us <us>] [--load <N·m>] [--sensor <key=value>]...
+                    [--engine-physics <name=value,...>]
        sh705x trace --flash <flash.bin> [--max <instructions>] [--force <addr:mask>]...
                     [--adc <channel:code>]... [--eeprom <eeprom.bin>]
                     [--eeprom-layout <blocks>[le]] [--eeprom-out <eeprom.bin>]
@@ -888,6 +889,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }))
         }
         "plant" => {
+            let mut physics = None;
             let (mut millis, mut step_us, mut load, mut gear) =
                 (5000u64, 1000u64, plant::IDLE_LOAD, None);
             let (mut o, args) = parse_ecu("plant", rest, &mut |opt, value| match opt {
@@ -899,6 +901,14 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 "--step-us" => {
                     let v = value.ok_or("--step-us needs a value")?;
                     step_us = v.parse().map_err(|_| format!("bad --step-us '{v}'"))?;
+                    Ok(true)
+                }
+                "--engine-physics" => {
+                    physics = Some(
+                        value
+                            .cloned()
+                            .ok_or("--engine-physics needs name=value,...")?,
+                    );
                     Ok(true)
                 }
                 "--load" => {
@@ -932,6 +942,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 step_us,
                 load,
                 gear,
+                physics,
             }))
         }
         "disasm" => {

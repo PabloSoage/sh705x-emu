@@ -58,6 +58,10 @@ pub enum Cmd {
     Plants(PlantMode),
     /// Feed the firmware the temperatures of the engine's physics, or stop.
     PhysicsFeed(bool),
+    /// Set constants of the engine's physics, `name=value,...`.
+    Physics(String),
+    /// Start the physics' highest values again.
+    ClearMaxima,
     /// Trace the maps the firmware reads, or stop.
     TraceMaps(bool),
     /// Watch the pins as waveforms (the oscilloscope), or stop.
@@ -136,6 +140,8 @@ pub struct Snapshot {
     pub plant: Option<State>,
     /// Whether the engine's physics feeds the firmware its temperatures.
     pub physics_feed: bool,
+    /// Whether the turbocharger's shaft gives the boost.
+    pub physics_shaft: bool,
     /// Where the drive is, if there is one.
     pub drive: Option<session::drive::Moment>,
     /// The history the engine view draws (the same one in every snapshot).
@@ -261,6 +267,10 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
                 Cmd::Rpm(r) => ecu.set_rpm(r),
                 Cmd::Plants(mode) => ecu.set_plants(mode),
                 Cmd::PhysicsFeed(on) => ecu.set_physics_feed(on),
+                Cmd::Physics(list) => {
+                    let _ = ecu.set_physics(&list);
+                }
+                Cmd::ClearMaxima => ecu.clear_maxima(),
                 Cmd::Preset(idle) => ecu.preset(idle),
                 Cmd::Drive(d) => ecu.start_drive(d),
                 Cmd::Memory(a) => mem_addr = a,
@@ -378,6 +388,7 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
                 known: ecu.software.is_some(),
                 plant: ecu.plant,
                 physics_feed: ecu.physics_feed,
+                physics_shaft: ecu.physics_shaft(),
                 drive: ecu.drive(),
                 scope: scope.clone(),
                 variables: variables.clone(),
@@ -418,6 +429,7 @@ pub fn first_snapshot(m: &Machine, engine: &Engine) -> Snapshot {
         known: true,
         plant: None,
         physics_feed: false,
+        physics_shaft: false,
         drive: None,
         scope: Arc::default(),
         variables: Arc::default(),

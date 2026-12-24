@@ -49,6 +49,9 @@ object Native {
     /** Feeds the firmware the coolant and exhaust temperatures of the engine's physics. */
     external fun physicsFeed(on: Boolean)
 
+    /** Takes the boost from the turbocharger's own shaft instead of the car's readings. */
+    external fun physicsShaft(on: Boolean)
+
     /** All sensors and the speed at once: ignition on and still (false) or idling. */
     external fun preset(idle: Boolean)
 

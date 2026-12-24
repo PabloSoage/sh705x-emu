@@ -26,6 +26,7 @@
     <string name="real_time">Tiempo real</string>
     <string name="physics_title">Física del motor (un modelo, sin medir)</string>
     <string name="physics_feed">Dar a la ECU su refrigerante y sus temperaturas de escape</string>
+    <string name="physics_shaft">Soplado del propio eje del turbo</string>
     <string name="plants">Plantas</string>
     <string name="plants_off">No</string>
     <string name="plants_held">Fijo</string>

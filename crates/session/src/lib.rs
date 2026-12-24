@@ -155,6 +155,8 @@ pub struct Session {
     /// The engine physics with the plants feeds the firmware its coolant and exhaust
     /// temperature sensors (see [`engine::physics`]).
     pub physics_feed: bool,
+    /// Constants of that physics set by name, kept when the plants are put again.
+    physics_constants: Vec<(String, f64)>,
     /// Cycle of the plants' last step.
     plant_cycle: u64,
     /// The maps the firmware reads, while they are traced.
@@ -228,6 +230,7 @@ impl Session {
             plant: None,
             plants: None,
             physics_feed: false,
+            physics_constants: Vec::new(),
             plant_cycle,
             maps: None,
             osc: None,
@@ -527,6 +530,9 @@ impl Session {
         let ambient = self.engine.sensor("intake").unwrap_or(20.0);
         if let Some(p) = self.plants.as_mut() {
             let mut ph = engine::physics::Physics::a17dtj(coolant, ambient);
+            for (k, v) in &self.physics_constants {
+                let _ = ph.set(k, *v);
+            }
             ph.feed = self.physics_feed;
             p.physics = Some(ph);
         }
@@ -534,6 +540,53 @@ impl Session {
         self.plant_cycle = self.m.cpu.cycles;
         if self.plants.is_none() {
             self.engine.apply(&mut self.m);
+        }
+    }
+
+    /// Sets constants of the engine's physics, `name=value,...`
+    /// ([`engine::physics::CONSTANTS`]), now and for the plants put later; all of them or,
+    /// with a wrong one, none.
+    pub fn set_physics(&mut self, list: &str) -> Result<(), String> {
+        let mut set = Vec::new();
+        for kv in list.split(',').filter(|t| !t.trim().is_empty()) {
+            let (k, v) = kv
+                .split_once('=')
+                .ok_or_else(|| format!("'{kv}' is not name=value"))?;
+            let v: f64 = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("'{kv}': not a number"))?;
+            engine::physics::Physics::a17dtj(85.0, 20.0).set(k.trim(), v)?;
+            set.push((k.trim().to_string(), v));
+        }
+        for (k, v) in set {
+            if k == "feed" {
+                self.set_physics_feed(v != 0.0);
+                continue;
+            }
+            if let Some(ph) = self.plants.as_mut().and_then(|p| p.physics.as_mut()) {
+                ph.set(&k, v)?;
+            }
+            // The coolant and the oil are where the engine is now, not constants.
+            if k != "coolant" && k != "oil" {
+                self.physics_constants.retain(|c| c.0 != k);
+                self.physics_constants.push((k, v));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the turbocharger's shaft gives the boost.
+    pub fn physics_shaft(&self) -> bool {
+        self.physics_constants
+            .iter()
+            .any(|(k, v)| k == "shaft" && *v != 0.0)
+    }
+
+    /// Starts the physics' highest values again.
+    pub fn clear_maxima(&mut self) {
+        if let Some(ph) = self.plants.as_mut().and_then(|p| p.physics.as_mut()) {
+            ph.maxima = engine::physics::Maxima::default();
         }
     }
 

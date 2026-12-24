@@ -477,8 +477,9 @@ it, set `breakpoints` and `watch` points and read their hits, see the `registers
 (`set_engine`, `set_plants`), talk to the ECU as an ELM327 would (`elm`), `read_dtcs`, look
 at the `can_log` and the `interrupts` (with their priority and rate), read RAM `variables`
 by the names of an A2L given to `open`, see the `engine_physics` (and feed the ECU its
-temperatures with `set_physics_feed`), and `trace_maps` to list the `maps` the firmware
-reads. Nothing runs between calls, so the same calls give the same answers. On the Astra's
+temperatures with `set_physics_feed`), read a `calibration` object by its A2L name and
+change a cell of it in the emulated flash (`set_calibration`; no file is written), and
+`trace_maps` to list the `maps` the firmware reads and how the `faults`' tests go. Nothing runs between calls, so the same calls give the same answers. On the Astra's
 flash and EEPROM, five seconds of idle on the firmware's torque take 1.2 s; `010C` answers
 `41 0C 0B B8` (750 rpm) and the maps trace sees 590 maps in 100 ms [MED].
 
@@ -715,18 +716,27 @@ says what that does to the engine. `engine::physics` is a model of it, run besid
 plants wherever they run (the window, the Android app, `plant`, the MCP server and
 `injection-scenarios --physics`):
 
-- one cylinder's closed cycle, degree by degree: the ignition delay (Hardenberg and Hase),
-  the heat release (two Wiebe functions, premixed and diffusion, split as Watson), the heat
+- one cylinder's closed cycle, degree by degree: the ignition delay (Hardenberg and Hase,
+  summed as Livengood and Wu), the heat release (two Wiebe functions, premixed and diffusion, split as Watson), the heat
   lost to the walls (Woschni) and the work: peak pressure and where it comes, the steepest
   rise, the pressure and temperature at the end of compression with no fuel (what the boost
-  and the compression give), CA10/50/90;
+  and the compression give), CA10/50/90, and the pressure curve, which the window draws.
+  Where the injectors fire, each pilot burns on its own: where it comes is read from the
+  injector's pulses and its fuel from the firmware's own map of injection time;
 - the turbocharger's power balance: the compressor's work for the boost there is, and the
   back pressure the turbine needs to give it, with the temperatures before and after it;
-  it says when the exhaust has not got the energy for that boost;
+  it says when the exhaust has not got the energy for that boost. The boost itself follows
+  the car's readings or, if asked, the turbocharger's own shaft with its inertia, driven
+  through the vanes: held at the car's fuel and usual vanes it settles within −11…+13 % of
+  the car's boost at six points from 1500 to 4000 rpm [DER];
 - the balance: brake torque and power, friction (Chen and Flynn) and pumping, efficiency,
   g/kWh, lambda, and where the fuel's energy goes;
 - what changes slowly: the coolant (thermostat, radiator, fan), the oil's temperature and
-  pressure (pump, viscosity, relief valve), the turbine housing and the exhaust sensors.
+  pressure (pump, viscosity, relief valve), the turbine housing, the piston crown and the
+  exhaust sensors; and the highest value of each since power-on.
+
+`--engine-physics compression=16.5,shaft=1` changes its constants by name, in `plant` and in
+`injection-scenarios` (MCP: `set_engine_physics`).
 
 It reads the firmware's own injection timing: `FFFF3974` on AX36 and AX39, where raising
 the four base timing maps by 3° raises it by 3° and moves every injector pulse 3°, 200 µs

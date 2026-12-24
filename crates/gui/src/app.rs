@@ -700,7 +700,7 @@ impl App {
                             ui.end_row();
                         }
                     });
-                    physics_panel(ui, p, s.physics_feed, &mut |on| self.send(Cmd::PhysicsFeed(on)));
+                    physics_panel(ui, p, (s.physics_feed, s.physics_shaft), &mut |c| self.send(c));
                 }
                 ui.label("Sensors as the ECU reports them:");
                 for &(key, value) in &s.engine.sensors.values {
@@ -944,8 +944,8 @@ fn sensor_range(key: &str) -> (std::ops::RangeInclusive<f64>, &'static str) {
 pub(crate) fn physics_panel(
     ui: &mut egui::Ui,
     p: &engine::plants::State,
-    feed: bool,
-    send: &mut dyn FnMut(bool),
+    (feed, shaft): (bool, bool),
+    send: &mut dyn FnMut(Cmd),
 ) {
     egui::CollapsingHeader::new("Engine physics (a model, not measured)")
         .default_open(true)
@@ -960,11 +960,25 @@ pub(crate) fn physics_panel(
                 )
                 .changed()
             {
-                send(on);
+                send(Cmd::PhysicsFeed(on));
+            }
+            let mut turning = shaft;
+            if ui
+                .checkbox(&mut turning, "Boost from the turbocharger's own shaft")
+                .on_hover_text(
+                    "The boost comes from a shaft with its inertia, driven by the exhaust \
+                     through the vanes, instead of the car's readings",
+                )
+                .changed()
+            {
+                send(Cmd::Physics(format!("shaft={}", turning as u8)));
             }
             let Some(t) = p.thermal else {
                 return;
             };
+            if let Some(s) = &p.physics {
+                pressure_curve(ui, &s.cycle);
+            }
             let num = |v: f64, unit: &str, digits: usize| {
                 if v.is_finite() {
                     format!("{v:.digits$} {unit}")
@@ -1032,6 +1046,7 @@ pub(crate) fn physics_panel(
                         ("to exhaust", num(s.to_exhaust * 100.0, "%", 0), ""),
                         ("to friction", num(s.to_friction * 100.0, "%", 0), ""),
                         ("compressor", num(tb.ratio, "", 2), "pressure ratio"),
+                        ("turbo speed", num(tb.speed_rpm, "rpm", 0), ""),
                         ("after compr.", num(tb.compressor_out_c, "°C", 0), ""),
                         (
                             "charge air",
@@ -1076,6 +1091,7 @@ pub(crate) fn physics_panel(
                         if t.fan { "fan on" } else { "fan off" },
                     ),
                 ]);
+                rows.push(("piston crown", num(t.piston_c, "°C", 0), ""));
                 for (name, value, note) in rows {
                     ui.monospace(name);
                     ui.monospace(value);
@@ -1083,7 +1099,81 @@ pub(crate) fn physics_panel(
                     ui.end_row();
                 }
             });
+            if let Some(m) = &p.maxima {
+                ui.horizontal(|ui| {
+                    ui.strong("Highest so far");
+                    if ui.small_button("Clear").clicked() {
+                        send(Cmd::ClearMaxima);
+                    }
+                });
+                ui.monospace(format!(
+                    "cylinder {:.1} bar, {:.1} bar/°\nbefore the turbine {:.0} °C, EGT1 {:.0} °C\n\
+                     housing {:.0} °C, piston {:.0} °C\nturbo {:.0} rpm\noil {:.1} °C, coolant {:.1} °C",
+                    m.peak_bar,
+                    m.rise_bar_per_deg,
+                    m.before_c,
+                    m.egt1_c,
+                    m.turbine_c,
+                    m.piston_c,
+                    m.turbo_rpm,
+                    m.oil_c,
+                    m.coolant_c
+                ));
+            }
         });
+}
+
+/// The cylinder pressure of the last cycle against the crank, its peak marked.
+fn pressure_curve(ui: &mut egui::Ui, c: &engine::physics::Cycle) {
+    let size = egui::vec2(ui.available_width().min(380.0), 110.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let paint = ui.painter_at(rect);
+    let v = ui.visuals();
+    paint.rect_filled(rect, 2.0, v.extreme_bg_color);
+    let points: Vec<(f64, f64)> = c.trace.points().collect();
+    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        return;
+    };
+    let top = (c.peak_bar * 1.15).max(10.0);
+    let at = |deg: f64, bar: f64| {
+        egui::pos2(
+            rect.left() + ((deg - first.0) / (last.0 - first.0)) as f32 * rect.width(),
+            rect.bottom() - (bar / top) as f32 * rect.height(),
+        )
+    };
+    let tdc = at(0.0, 0.0).x;
+    paint.vline(tdc, rect.y_range(), v.widgets.noninteractive.bg_stroke);
+    paint.add(egui::Shape::line(
+        points.iter().map(|&(d, b)| at(d, b)).collect(),
+        egui::Stroke::new(1.5, v.hyperlink_color),
+    ));
+    paint.circle_filled(at(c.peak_deg, c.peak_bar), 3.0, v.warn_fg_color);
+    let font = egui::FontId::proportional(11.0);
+    let text = |p, a, t: String| paint.text(p, a, t, font.clone(), v.text_color());
+    text(
+        rect.left_top() + egui::vec2(4.0, 3.0),
+        egui::Align2::LEFT_TOP,
+        "cylinder pressure, last cycle".into(),
+    );
+    text(
+        egui::pos2(tdc - 3.0, rect.bottom() - 2.0),
+        egui::Align2::RIGHT_BOTTOM,
+        "TDC".into(),
+    );
+    text(
+        rect.right_top() + egui::vec2(-4.0, 3.0),
+        egui::Align2::RIGHT_TOP,
+        format!("{:.0} bar at {:.0}°", c.peak_bar, c.peak_deg),
+    );
+    if let Some(p) = response.hover_pos() {
+        let deg = first.0 + ((p.x - rect.left()) / rect.width()) as f64 * (last.0 - first.0);
+        if let Some(q) = points
+            .iter()
+            .min_by(|a, b| (a.0 - deg).abs().total_cmp(&(b.0 - deg).abs()))
+        {
+            response.on_hover_text(format!("{:.0}°: {:.1} bar", q.0, q.1));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1273,12 +1363,14 @@ mod tests {
                 egr_share: 0.0,
                 rail_mpa: 110.0,
                 coolant_c: 90.0,
+                ..Default::default()
             },
             95.0,
         );
         snap.plant = Some(engine::plants::State {
             physics: Some(full),
             thermal: Some(engine::physics::Thermal::warm(90.0)),
+            maxima: Some(engine::physics::Maxima::default()),
             ..Default::default()
         });
         // Some history for the engine view: the crank turning, an injector pulse.

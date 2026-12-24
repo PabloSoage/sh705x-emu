@@ -29,9 +29,11 @@ Usage:
                                [--mass <kg>] [--crr <c>] [--cda <m2>] [--intake <degC, 30>]
                                [--sensor <key=value>]... [--watch <hex RAM address>[:u8]]...
                                [--follow <t,rpm,kmh.csv>] [--every <ms, 100>]
+                               [--at <s:key=value>]...
   All four also take [--eeprom <8 KB dump>] [--can <ID:DATA@MS>]... [--aot <library>]
                     [--sensor <key=value>]... (e.g. --sensor baro=80 for altitude)
                     [--physics] [--feed-sensors] [--ambient <degC, 20>]
+                    [--engine-physics <name=value,...>]
 
 --physics runs a model of the engine beside the plants (engine::physics: the cylinder
 degree by degree, the turbocharger's power balance, friction, coolant and oil) on the fuel,
@@ -40,6 +42,11 @@ pressure, combustion phasing, exhaust temperatures and back pressure, lambda, ef
 and g/kWh, coolant, oil temperature and pressure. None of it is measured on the car.
 --feed-sensors also feeds the firmware the coolant and the two exhaust temperatures it
 computes, so its protections (the fuel cut by exhaust temperature) act on them.
+--engine-physics changes the model's constants by name (a wrong name lists them all), e.g.
+compression=16.5; shaft=1 takes the boost from the turbocharger's own shaft, with its
+inertia, instead of the car's readings.
+accel --at changes an input at a time: a sensor (2.5:baro=80) or one of the model's
+constants (10:physics:ambient=40).
 
 accel plays a pedal against time (CSV with a header, t in s and pedal travel in %) with
 the engine free in gear: its speed comes from the firmware's net torque and the car's load,
@@ -216,6 +223,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 intake_c: 30.0,
                 sensors: Vec::new(),
                 watch: Vec::new(),
+                at: Vec::new(),
                 car: CarInputs::default(),
                 follow: None,
                 every_ms: 100,
@@ -234,6 +242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "--crr" => o.c_rr = Some(v.parse().map_err(|_| format!("bad --crr '{v}'"))?),
                     "--sensor" => o.sensors.push(v),
                     "--watch" => o.watch.push(Watch::parse(&v)?),
+                    "--at" => o.at.push(accel::Change::parse(&v)?),
                     name @ ("--eeprom" | "--can" | "--aot") => {
                         o.car.option(name, &v)?;
                     }
@@ -273,11 +282,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The physics options, taken out of the arguments before any command reads them.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct PhysicsFlags {
     physics: bool,
     feed: bool,
     ambient_c: Option<f64>,
+    constants: String,
 }
 
 impl PhysicsFlags {
@@ -294,6 +304,14 @@ impl PhysicsFlags {
                     f.feed = true;
                     args.remove(i);
                 }
+                "--engine-physics" => {
+                    let v = args
+                        .get(i + 1)
+                        .ok_or("--engine-physics needs name=value,...")?;
+                    engine::physics::Physics::a17dtj(85.0, 20.0).set_all(v)?;
+                    f.constants = v.clone();
+                    args.drain(i..i + 2);
+                }
                 "--ambient" => {
                     let v = args.get(i + 1).ok_or("--ambient needs degC")?;
                     f.ambient_c = Some(v.parse().map_err(|_| format!("bad --ambient '{v}'"))?);
@@ -307,6 +325,7 @@ impl PhysicsFlags {
 
     fn apply(&self, car: &mut CarInputs) {
         car.physics |= self.physics;
+        car.constants.clone_from(&self.constants);
         car.feed |= self.feed;
         car.ambient_c = self.ambient_c.or(car.ambient_c);
     }
@@ -359,6 +378,7 @@ fn print_physics(s: &engine::physics::Snapshot, t: Option<&engine::physics::Ther
         "Compressor:             ratio {:.2}, out {:.0} °C, {:.1} kW, corrected flow {:.3} kg/s; charge after intercooler {:.0} °C",
         tb.ratio, tb.compressor_out_c, tb.compressor_kw, tb.corrected_flow, tb.charge_c
     );
+    println!("Turbocharger speed:     {:.0} rpm", tb.speed_rpm);
     println!(
         "Turbine:                in {:.0} °C at {:.0} kPa, out {:.0} °C at {:.0} kPa{}",
         tb.before_c,
@@ -381,8 +401,8 @@ fn print_physics(s: &engine::physics::Snapshot, t: Option<&engine::physics::Ther
             if t.fan { "on" } else { "off" }
         );
         println!(
-            "Exhaust sensors:        EGT1 {:.0} °C, EGT2 {:.0} °C; turbine housing {:.0} °C",
-            t.egt1_c, t.egt2_c, t.turbine_c
+            "Exhaust sensors:        EGT1 {:.0} °C, EGT2 {:.0} °C; turbine housing {:.0} °C, piston crown {:.0} °C",
+            t.egt1_c, t.egt2_c, t.turbine_c, t.piston_c
         );
     }
 }
@@ -471,6 +491,16 @@ mod tests {
         assert!(car.physics().is_some_and(|p| p.feed && p.ambient_c == 35.0));
         assert!(CarInputs::default().physics().is_none());
         let mut bad: Vec<String> = vec!["x".into(), "--ambient".into()];
+        assert!(PhysicsFlags::take(&mut bad).is_err());
+        let mut args: Vec<String> = ["x", "--engine-physics", "compression=16.5,shaft=1"]
+            .map(String::from)
+            .into();
+        let mut car = CarInputs::default();
+        PhysicsFlags::take(&mut args).unwrap().apply(&mut car);
+        assert!(car
+            .physics()
+            .is_some_and(|p| p.geometry.compression == 16.5 && p.shaft.is_some()));
+        let mut bad: Vec<String> = ["--engine-physics", "bore=1"].map(String::from).into();
         assert!(PhysicsFlags::take(&mut bad).is_err());
     }
 }

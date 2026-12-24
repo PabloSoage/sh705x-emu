@@ -302,6 +302,7 @@ private fun Load(
 private fun Physics() {
     var lines by remember { mutableStateOf("") }
     var feed by rememberSaveable { mutableStateOf(false) }
+    var shaft by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         while (true) {
             lines = Native.physics()
@@ -317,6 +318,13 @@ private fun Physics() {
                     Native.physicsFeed(it)
                 })
                 Text(stringResource(R.string.physics_feed), style = MaterialTheme.typography.bodySmall)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = shaft, onCheckedChange = {
+                    shaft = it
+                    Native.physicsShaft(it)
+                })
+                Text(stringResource(R.string.physics_shaft), style = MaterialTheme.typography.bodySmall)
             }
             Text(lines, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
         }

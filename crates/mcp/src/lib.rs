@@ -218,7 +218,8 @@ impl Server {
             "engine_physics" => {
                 match ecu.s.plant.as_ref().and_then(|p| p.thermal.map(|t| (p, t))) {
                     Some((p, t)) => {
-                        let mut out = engine::physics::report(p.physics.as_ref(), &t);
+                        let mut out =
+                            engine::physics::report(p.physics.as_ref(), &t, p.maxima.as_ref());
                         out.push(format!(
                             "  feeding the ECU its temperatures: {}",
                             if ecu.s.physics_feed { "yes" } else { "no" }
@@ -227,6 +228,19 @@ impl Server {
                     }
                     None => Err("the plants are off: set_plants held or turning first".into()),
                 }
+            }
+            "set_engine_physics" => {
+                if let Some(list) = str_arg(a, "constants") {
+                    ecu.s.set_physics(list)?;
+                }
+                if a.get("clear_maxima").and_then(Value::as_bool) == Some(true) {
+                    ecu.s.clear_maxima();
+                }
+                let known: Vec<String> = engine::physics::CONSTANTS
+                    .iter()
+                    .map(|(k, what)| format!("  {k}: {what}"))
+                    .collect();
+                Ok(format!("set. The constants:\n{}", known.join("\n")))
             }
             "set_physics_feed" => {
                 let on = a
@@ -309,6 +323,9 @@ impl Server {
                 Ok(out.join("\n"))
             }
             "variables" => variables(ecu, a),
+            "calibration" => calibration(ecu, a),
+            "set_calibration" => set_calibration(ecu, a),
+            "faults" => faults(ecu, a),
             "trace_maps" => {
                 let on = a.get("on").and_then(Value::as_bool).unwrap_or(true);
                 ecu.s.trace_maps(on);
@@ -401,6 +418,171 @@ fn read_a2l(path: &str) -> Result<session::a2l::Description, String> {
 
 /// RAM variables by the names of the ASAP2 file: each name given, or up to 40 names that
 /// contain the text, with their values now.
+/// The calibration object `name` of the ASAP2 file, an exact name or the only one whose
+/// name contains it.
+fn characteristic<'d>(
+    d: &'d session::a2l::Description,
+    name: &str,
+) -> Result<&'d session::a2l::Characteristic, String> {
+    if let Some(c) = d.characteristics.iter().find(|c| c.name == name) {
+        return Ok(c);
+    }
+    let low = name.to_lowercase();
+    let found: Vec<_> = d
+        .characteristics
+        .iter()
+        .filter(|c| c.name.to_lowercase().contains(&low))
+        .collect();
+    match found.as_slice() {
+        [c] => Ok(c),
+        [] => Err(format!("no calibration object matches {name}")),
+        many => Err(format!(
+            "{} objects match {name}: {}",
+            many.len(),
+            many.iter()
+                .take(20)
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn calibration(ecu: &mut Ecu, a: &Value) -> ToolResult {
+    if let Some(p) = str_arg(a, "a2l") {
+        ecu.a2l = Some(read_a2l(p)?);
+    }
+    let d = ecu
+        .a2l
+        .as_ref()
+        .ok_or("no ASAP2 file: give a2l (here or to open)")?;
+    let c = characteristic(d, str_arg(a, "name").ok_or("name is needed")?)?;
+    let v = c.read(&|x| ecu.s.m.chip.peek(x));
+    let num = |x: f64| {
+        let t = format!("{x:.4}");
+        t.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    let mut out = vec![format!(
+        "{} at 0x{:06X} ({:?}, {} cells, {}): {}",
+        c.name,
+        c.values_at,
+        c.datatype,
+        c.cells(),
+        c.unit,
+        c.description
+    )];
+    for (k, ax) in v.axes.iter().enumerate() {
+        let name = ["x", "y", "z"].get(k).copied().unwrap_or("axis");
+        out.push(format!(
+            "{name}: {}",
+            ax.iter().map(|x| num(*x)).collect::<Vec<_>>().join(" ")
+        ));
+    }
+    let nx = v.axes.first().map_or(v.cells.len(), Vec::len).max(1);
+    for (row, r) in v.cells.chunks(nx).enumerate() {
+        out.push(format!(
+            "[{row}] {}",
+            r.iter().map(|x| num(*x)).collect::<Vec<_>>().join(" ")
+        ));
+    }
+    Ok(out.join("\n"))
+}
+
+/// Writes one cell of a calibration object into the emulated flash (never into a file).
+fn set_calibration(ecu: &mut Ecu, a: &Value) -> ToolResult {
+    let d = ecu
+        .a2l
+        .as_ref()
+        .ok_or("no ASAP2 file: give a2l to open or calibration")?;
+    let c = characteristic(d, str_arg(a, "name").ok_or("name is needed")?)?;
+    let x = a.get("x").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let y = a.get("y").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let value = a
+        .get("value")
+        .and_then(Value::as_f64)
+        .ok_or("value (a number) is needed")?;
+    let at = c
+        .cell_address(x, y)
+        .ok_or_else(|| format!("{} has no cell ({x}, {y})", c.name))?;
+    let before =
+        c.conversion
+            .physical(c.datatype.read(&|q| ecu.s.m.chip.peek(q), at, c.big_endian));
+    let (bytes, back) = c.encode(value)?;
+    let name = c.name.clone();
+    let written: Vec<u32> = (0..bytes.len() as u32).map(|k| at + k).collect();
+    for (k, &b) in bytes.iter().enumerate() {
+        if !ecu.s.m.chip.poke_rom(at + k as u32, b) {
+            return Err(format!("0x{:06X} is not in the flash", at + k as u32));
+        }
+    }
+    if let Some(t) = &ecu.s.maps {
+        t.lock()
+            .expect("map trace lock")
+            .reread(&ecu.s.m.chip, &written);
+    }
+    Ok(format!(
+        "{name} ({x}, {y}) at 0x{at:06X}: {before} -> {back} (in the emulated flash only)"
+    ))
+}
+
+/// The fault codes' tests as the maps trace sees them.
+fn faults(ecu: &mut Ecu, a: &Value) -> ToolResult {
+    let t = ecu
+        .s
+        .maps
+        .clone()
+        .ok_or("the maps are not traced: call trace_maps first")?;
+    let t = t.lock().expect("map trace lock");
+    let d = t
+        .dtcs
+        .as_ref()
+        .ok_or("this release's fault code table is not known")?;
+    let f = str_arg(a, "filter").unwrap_or("").trim().to_uppercase();
+    let failing = a.get("failing").and_then(Value::as_bool).unwrap_or(false);
+    let disabled = a.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+    let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+    let tests: u64 = d.tested.values().map(|t| t.tests).sum();
+    let mut out = vec![format!(
+        "{} codes, {} enabled, {} tested live ({tests} tests); reported: {} confirmed, {} pending",
+        d.table.len(),
+        d.table.iter().filter(|x| x.enabled()).count(),
+        d.tested.len(),
+        d.confirmed.len(),
+        d.pending.len()
+    )];
+    out.push("index code   enabled fails/tests last status    text".into());
+    let rows = d.table.iter().filter(|x| {
+        let t = d.tested.get(&x.index);
+        (f.is_empty()
+            || x.code().contains(&f)
+            || d.text(x.raw).is_some_and(|t| t.to_uppercase().contains(&f)))
+            && (!failing || t.is_some_and(|t| t.last == 1))
+            && (!disabled || !x.enabled())
+    });
+    for x in rows.take(limit) {
+        let t = d.tested.get(&x.index);
+        let status = if d.confirmed.contains(&x.raw) {
+            "confirmed"
+        } else if d.pending.contains(&x.raw) {
+            "pending"
+        } else {
+            ""
+        };
+        out.push(format!(
+            "{:5} {:6} {:7} {:>5}/{:<5} {:4} {:9} {}",
+            x.index,
+            x.code(),
+            if x.enabled() { "yes" } else { "no" },
+            t.map_or(0, |t| t.fails),
+            t.map_or(0, |t| t.tests),
+            t.map_or("-".into(), |t| t.last.to_string()),
+            status,
+            d.text(x.raw).unwrap_or_default()
+        ));
+    }
+    Ok(out.join("\n"))
+}
+
 fn variables(ecu: &mut Ecu, a: &Value) -> ToolResult {
     if let Some(p) = str_arg(a, "a2l") {
         ecu.a2l = Some(read_a2l(p)?);
@@ -851,6 +1033,14 @@ fn tools() -> Value {
             "inputSchema": { "type": "object" }
         },
         {
+            "name": "set_engine_physics",
+            "description": "Sets constants of the engine model by name, 'compression=16.5,shaft=1' (shaft=1 takes the boost from the turbocharger's own shaft, with its inertia, instead of the car's readings), or clears its highest values; lists the names. They hold until close.",
+            "inputSchema": { "type": "object", "properties": {
+                "constants": { "type": "string", "description": "name=value,name=value..." },
+                "clear_maxima": { "type": "boolean" }
+            } }
+        },
+        {
             "name": "set_physics_feed",
             "description": "Feeds the firmware the coolant and the two exhaust gas temperatures the engine model computes, instead of the sensors as set, so its protections (the fuel cut by exhaust temperature) act on them; false gives the sensors back.",
             "inputSchema": { "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] }
@@ -873,6 +1063,34 @@ fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": {
                 "names": { "type": "array", "items": { "type": "string" }, "description": "names, or text in them" },
                 "a2l": { "type": "string", "description": "an ASAP2 file to load first (else the one given to open)" }
+            } }
+        },
+        {
+            "name": "calibration",
+            "description": "A calibration object of the ASAP2 file, read from the emulated flash (so with any change set_calibration made): its axes, then a row of cells per point of the second axis, in physical units.",
+            "inputSchema": { "type": "object", "properties": {
+                "name": { "type": "string", "description": "its name, or text only it contains" },
+                "a2l": { "type": "string", "description": "an ASAP2 file to load first (else the one given to open)" }
+            }, "required": ["name"] }
+        },
+        {
+            "name": "set_calibration",
+            "description": "Changes one cell of a calibration object, by its ASAP2 name, in the emulated flash only (no file is written): x along the first axis, y along the second, the value in physical units (rounded to what the cell holds). The firmware reads it from then on.",
+            "inputSchema": { "type": "object", "properties": {
+                "name": { "type": "string" },
+                "x": { "type": "integer", "minimum": 0 },
+                "y": { "type": "integer", "minimum": 0 },
+                "value": { "type": "number" }
+            }, "required": ["name", "value"] }
+        },
+        {
+            "name": "faults",
+            "description": "The fault codes' tests as the firmware runs them (needs trace_maps on): per code, whether it is enabled, how often it was tested and failed, its last result and whether it is reported confirmed or pending. Filter by text, failing only or disabled only.",
+            "inputSchema": { "type": "object", "properties": {
+                "filter": { "type": "string" },
+                "failing": { "type": "boolean" },
+                "disabled": { "type": "boolean" },
+                "limit": { "type": "integer", "minimum": 1 }
             } }
         },
         {

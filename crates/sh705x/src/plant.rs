@@ -31,6 +31,9 @@ pub struct PlantOptions {
     pub load: f64,
     /// Optional gearbox gear (`0` = neutral, `1..=6` = forward gear) for vehicle road load.
     pub gear: Option<u8>,
+    /// Constants of the engine's physics, `name=value,...`
+    /// ([`engine::physics::CONSTANTS`]).
+    pub physics: Option<String>,
 }
 
 /// The load on a warm idling Astra beyond the friction the firmware models, N·m: the
@@ -112,7 +115,9 @@ pub fn plant(o: &PlantOptions) -> Result<String, String> {
         .map(|(_, v)| v)
         .next_back()
         .unwrap_or(85.0);
-    rig.plants.physics = Some(engine::physics::Physics::a17dtj(coolant, 20.0));
+    let mut physics = engine::physics::Physics::a17dtj(coolant, 20.0);
+    physics.set_all(o.physics.as_deref().unwrap_or(""))?;
+    rig.plants.physics = Some(physics);
     let samples = o.millis * 1000 / o.step_us.max(1);
     let mut trace: Vec<Sample> = Vec::new();
     for k in 0..samples {
@@ -266,7 +271,7 @@ pub fn plant(o: &PlantOptions) -> Result<String, String> {
     }
     if let Some(ph) = &rig.plants.physics {
         writeln!(out).unwrap();
-        for line in engine::physics::report(ph.latest.as_ref(), &ph.thermal) {
+        for line in engine::physics::report(ph.latest.as_ref(), &ph.thermal, Some(&ph.maxima)) {
             writeln!(out, "{line}").unwrap();
         }
     }

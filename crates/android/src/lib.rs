@@ -40,6 +40,8 @@ pub enum Order {
     Plants(PlantMode),
     /// Feed the firmware the temperatures of the engine's physics, or stop.
     PhysicsFeed(bool),
+    /// Set constants of the engine's physics, `name=value,...`.
+    Physics(String),
     /// All sensors and the speed at once: ignition on and still (false) or idling.
     Preset(bool),
     /// Paused, run to the next tooth position (6°).
@@ -358,6 +360,9 @@ fn run(
                 }
                 Order::Plants(p) => ecu.set_plants(p),
                 Order::PhysicsFeed(on) => ecu.set_physics_feed(on),
+                Order::Physics(list) => {
+                    let _ = ecu.set_physics(&list);
+                }
                 Order::Preset(idle) => ecu.preset(idle),
                 Order::NextTooth => {
                     running = false;
@@ -504,8 +509,9 @@ fn run(
                     .plant
                     .as_ref()
                     .and_then(|p| {
-                        p.thermal
-                            .map(|t| engine::physics::report(p.physics.as_ref(), &t))
+                        p.thermal.map(|t| {
+                            engine::physics::report(p.physics.as_ref(), &t, p.maxima.as_ref())
+                        })
                     })
                     .unwrap_or_default(),
             };

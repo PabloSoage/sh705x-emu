@@ -12,6 +12,10 @@ pub struct Software {
     pub id: &'static str,
     /// Where it keeps its variables.
     pub ram: Ram,
+    /// The descriptor of its map of injection time, ms, by rail pressure, MPa, and fuel,
+    /// mm³. AX36's found by its behaviour; the others by the same instructions around the
+    /// place that loads it (0x3FA78), a single match in each [DER].
+    pub injection_time: u32,
 }
 
 /// Where a release keeps the variables read here: floats in RAM.
@@ -64,14 +68,17 @@ pub struct Ram {
 pub const KNOWN: &[Software] = &[
     Software {
         id: "NCLSW420AX36",
+        injection_time: 0x9_BC30,
         ram: AX,
     },
     Software {
         id: "NCLSW440AX39",
+        injection_time: 0x9_BEEC,
         ram: AX,
     },
     Software {
         id: "NCLNP000AZ03",
+        injection_time: 0x9_E164,
         ram: Ram {
             rpm: 0xFFFE_B944,
             torque: 0xFFFE_FDE0,
@@ -88,6 +95,7 @@ pub const KNOWN: &[Software] = &[
     },
     Software {
         id: "NCLNP030AZ07",
+        injection_time: 0x9_EA54,
         ram: Ram {
             rpm: 0xFFFE_B944,
             torque: 0xFFFE_FDC8,

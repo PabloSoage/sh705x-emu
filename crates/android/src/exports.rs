@@ -228,6 +228,20 @@ pub extern "system" fn Java_com_varuna_sh705x_Native_physics<'l>(
     })
 }
 
+/// Takes the boost from the turbocharger's own shaft, with its inertia, or from the car's
+/// readings again.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_varuna_sh705x_Native_physicsShaft<'l>(
+    mut env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    on: jboolean,
+) {
+    unit(&mut env, |_| {
+        send(Order::Physics(format!("shaft={}", on as u8)));
+        Ok(())
+    })
+}
+
 /// Feeds the firmware the coolant and exhaust temperatures of the engine's physics, or
 /// gives it back the sensors as set.
 #[unsafe(no_mangle)]

@@ -5,6 +5,7 @@
 use crate::runner::{addrs_for, CarInputs};
 use engine::bus::Road;
 use engine::crank::Crank;
+use engine::physics::Physics;
 use engine::plants::{f32_at, Plants, Wiring, ASTRA};
 use engine::sensors::{input, maf_hz, pedal_sensors, Sensors, MAF_KEY};
 use engine::vehicle::Vehicle;
@@ -38,6 +39,8 @@ pub struct AccelOptions {
     pub intake_c: f64,
     /// Other sensors, `key=value` in physical units (engine::sensors).
     pub sensors: Vec<String>,
+    /// What changes on the way.
+    pub at: Vec<Change>,
     /// The EEPROM and the frames of the rest of the car.
     pub car: CarInputs,
     /// RAM printed as extra columns, named `0x...`.
@@ -213,6 +216,7 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
         quantity_at: Some(addrs.fuel_requested),
         rail_asked_at: Some(addrs.rail_pressure_desired),
         soi_asked_at: engine::software::identify(&bytes).and_then(|s| s.ram.soi_asked),
+        injection_time_at: engine::software::identify(&bytes).map(|s| s.injection_time),
         ..ASTRA
     };
     let mut plants = Plants::new(wiring, rpm0, Some(Crank::new(rpm0)), rest_kpa, o.intake_c);
@@ -222,6 +226,8 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
         plants.road = Some(road.clone());
     }
     plants.held = true;
+    let mut due: Vec<&Change> = o.at.iter().collect();
+    due.sort_by(|a, b| b.t.total_cmp(&a.t));
     let every = o.every_ms.max(1);
 
     let ms = |s: f64| (s * 1000.0).round() as u64;
@@ -232,7 +238,7 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
         write!(out, ",0x{:08X}", w.addr).unwrap();
     }
     if plants.physics.is_some() {
-        out.push_str(",soi,pmax_bar,ca50,t3_c,egt1_c,egt2_c,p3_kpa,lambda,g_kwh,model_nm,coolant_c,oil_c,oil_bar");
+        out.push_str(",soi,pmax_bar,ca50,t3_c,egt1_c,egt2_c,p3_kpa,lambda,g_kwh,model_nm,coolant_c,oil_c,oil_bar,boost_kpa,turbo_rpm,piston_c");
     }
     out.push('\n');
     let mut last: Option<f64> = None;
@@ -242,6 +248,21 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
         if last.is_none_or(|l| (p - l).abs() > 0.05) {
             set_pedal(&mut m, p);
             last = Some(p);
+        }
+        while let Some(c) = due.pop_if(|c| k >= warm && c.t <= t) {
+            if c.physics {
+                let ph = plants
+                    .physics
+                    .as_mut()
+                    .ok_or("--at ...:physics:... needs --physics")?;
+                ph.set(&c.key, c.value)?;
+                continue;
+            }
+            let i = input(&c.key).ok_or_else(|| format!("no sensor '{}'", c.key))?;
+            m.chip.adc.input[i.channel] = i.code(c.value);
+            if c.key == "baro" {
+                plants.rest_kpa = c.value;
+            }
         }
         if let Some(f) = &o.follow {
             let (rpm, kmh) = follow_at(f, t.max(0.0));
@@ -280,7 +301,7 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
             if let (Some(s), Some(th)) = (st.physics, st.thermal) {
                 write!(
                     out,
-                    ",{:.1},{:.1},{:.1},{:.0},{:.0},{:.0},{:.0},{:.2},{:.0},{:.1},{:.1},{:.1},{:.2}",
+                    ",{:.1},{:.1},{:.1},{:.0},{:.0},{:.0},{:.0},{:.2},{:.0},{:.1},{:.1},{:.1},{:.2},{:.1},{:.0},{:.0}",
                     s.soi_btdc,
                     s.cycle.peak_bar,
                     s.cycle.ca50,
@@ -293,11 +314,14 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
                     s.torque_nm,
                     th.coolant_c,
                     th.oil_c,
-                    th.oil_bar
+                    th.oil_bar,
+                    st.boost,
+                    s.turbo.speed_rpm,
+                    th.piston_c
                 )
                 .unwrap();
             } else if plants.physics.is_some() {
-                out.push_str(",,,,,,,,,,,,,");
+                out.push_str(",,,,,,,,,,,,,,,,");
             }
             out.push('\n');
         }
@@ -305,9 +329,70 @@ pub fn run_accel(o: &AccelOptions) -> Result<String, String> {
     Ok(out)
 }
 
+/// An input changed on the way (`--at`): seconds after the pedal starts, and a sensor or,
+/// with `physics:` before it, a constant of the engine's physics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    /// Seconds after the pedal starts.
+    pub t: f64,
+    /// A constant of the physics rather than a sensor.
+    pub physics: bool,
+    /// Its name.
+    pub key: String,
+    /// The value it takes, in its own units.
+    pub value: f64,
+}
+
+impl Change {
+    /// Reads `<s>:<key>=<value>` or `<s>:physics:<name>=<value>`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let bad = || format!("bad --at '{s}': want <s>:<key>=<value>");
+        let (t, rest) = s.split_once(':').ok_or_else(bad)?;
+        let (physics, kv) = match rest.strip_prefix("physics:") {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        let (key, value) = kv.split_once('=').ok_or_else(bad)?;
+        let (t, value) = (
+            t.parse().map_err(|_| bad())?,
+            value.parse().map_err(|_| bad())?,
+        );
+        if physics {
+            Physics::a17dtj(85.0, 20.0).set(key, value)?;
+        } else if input(key).is_none() {
+            return Err(format!("no sensor '{key}'"));
+        }
+        Ok(Self {
+            t,
+            physics,
+            key: key.into(),
+            value,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_on_the_way_is_a_sensor_or_a_constant() {
+        let c = Change::parse("2.5:baro=80").unwrap();
+        assert_eq!(
+            (c.t, c.physics, c.key.as_str(), c.value),
+            (2.5, false, "baro", 80.0)
+        );
+        assert!(Change::parse("3:physics:ambient=40").unwrap().physics);
+        for bad in [
+            "baro=80",
+            "1:nothing=3",
+            "1:physics:bore=3",
+            "x:baro=80",
+            "1:baro",
+        ] {
+            assert!(Change::parse(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn the_pedal_is_linear_between_samples_and_held_at_the_ends() {

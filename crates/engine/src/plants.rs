@@ -11,12 +11,13 @@
 use crate::actuators::{Egr, Solenoid};
 use crate::bus::Road;
 use crate::crank::Crank;
-use crate::physics::{Physics, Snapshot, Thermal};
+use crate::physics::{Maxima, PILOTS, Physics, Pilot, Snapshot, Thermal};
 use crate::rail::Rail;
 use crate::sensors::{Input, MAF_KEY, input, maf_hz};
 use crate::software::Software;
 use crate::turbo::Turbo;
 use crate::vehicle::Vehicle;
+use crate::wheel::CYCLES_PER_S;
 use sh7059::Machine;
 
 /// Where the plants meet one ECU: its outputs, as ATU-II (channel 0/1 = 6/7, timer
@@ -39,6 +40,8 @@ pub struct Wiring {
     pub rail_asked_at: Option<u32>,
     /// The main injection timing it asks for, ° BTDC, where its release is known.
     pub soi_asked_at: Option<u32>,
+    /// The descriptor of its map of injection time, where its release is known.
+    pub injection_time_at: Option<u32>,
 }
 
 /// The outputs of the Astra J's board (A17DTJ), found in its firmware NCLSW420AX36 [MED],
@@ -56,6 +59,7 @@ pub const ASTRA: Wiring = Wiring {
     quantity_at: None,
     rail_asked_at: None,
     soi_asked_at: None,
+    injection_time_at: None,
 };
 
 impl Wiring {
@@ -67,9 +71,128 @@ impl Wiring {
             quantity_at: software.map(|s| s.ram.quantity),
             rail_asked_at: software.map(|s| s.ram.rail_asked),
             soi_asked_at: software.and_then(|s| s.ram.soi_asked),
+            injection_time_at: software.map(|s| s.injection_time),
             ..ASTRA
         }
     }
+}
+
+/// Time an injector is driven before fuel flows, µs, where its firmware's own map is not
+/// known [SUP].
+const DEAD_US: f64 = 230.0;
+
+/// The injectors as the firmware knows them: the time it drives one for the fuel it wants,
+/// by rail pressure, read from the flash itself.
+#[derive(Clone, Debug)]
+pub struct Injector {
+    /// Rail pressures, MPa, and fuel, mm³.
+    rail: Vec<f64>,
+    fuel: Vec<f64>,
+    /// Times, ms, a row of rail pressures per fuel.
+    ms: Vec<f64>,
+}
+
+impl Injector {
+    /// The map whose descriptor is at `at`: counts, the pointers to its axes (floats) and to
+    /// its cells (16-bit words with a scale). None if it does not read as one.
+    pub fn read(m: &Machine, at: u32) -> Option<Self> {
+        let byte = |a: u32| m.chip.peek(a) as u32;
+        let half = |a: u32| byte(a) << 8 | byte(a + 1);
+        let long = |a: u32| half(a) << 16 | half(a + 2);
+        let (nx, ny) = (half(at), half(at + 2));
+        if !(2..=64).contains(&nx) || !(2..=64).contains(&ny) || byte(at + 16) != 8 {
+            return None;
+        }
+        let axis = |p: u32, n: u32| (0..n).map(|k| f32_at(m, p + 4 * k)).collect::<Vec<_>>();
+        let (scale, offset) = (f32_at(m, at + 20), f32_at(m, at + 24));
+        let cells = long(at + 12);
+        let map = Self {
+            rail: axis(long(at + 4), nx),
+            fuel: axis(long(at + 8), ny),
+            ms: (0..nx * ny)
+                .map(|k| offset + scale * half(cells + 2 * k) as f64)
+                .collect(),
+        };
+        let rising = |v: &[f64]| v.windows(2).all(|w| w[0] < w[1]);
+        (rising(&map.rail) && rising(&map.fuel)).then_some(map)
+    }
+
+    /// The fuel, mm³, of a pulse of `us` with the rail at `mpa`.
+    pub fn fuel(&self, us: f64, mpa: f64) -> f64 {
+        let n = self.rail.len();
+        let p = mpa.clamp(self.rail[0], self.rail[n - 1]);
+        let i = self
+            .rail
+            .iter()
+            .rposition(|&r| r <= p)
+            .unwrap_or(0)
+            .min(n - 2);
+        let f = (p - self.rail[i]) / (self.rail[i + 1] - self.rail[i]);
+        let time = |j: usize| {
+            let r = &self.ms[j * n..];
+            r[i] + (r[i + 1] - r[i]) * f
+        };
+        let t = us / 1000.0;
+        let last = self.fuel.len() - 1;
+        for j in 1..=last {
+            let (a, b) = (time(j - 1), time(j));
+            if t < b || j == last {
+                let q = if b > a { (t - a) / (b - a) } else { 1.0 };
+                return (self.fuel[j - 1] + (self.fuel[j] - self.fuel[j - 1]) * q).max(0.0);
+            }
+        }
+        0.0
+    }
+}
+
+/// The injections before the main one, from the injectors' own pulses (TO8I..L) of the last
+/// engine cycle before cycle `now`, at `rpm` with `fuel` mm³ a stroke: none where the
+/// firmware fires none (its immobiliser shut). The main one is the longest; the fuel is
+/// shared out by what `flows` gives for each pulse's length, µs.
+fn pilots(
+    pulses: &std::collections::VecDeque<(u8, u64, u64)>,
+    now: u64,
+    rpm: f64,
+    fuel: f64,
+    flows: &dyn Fn(f64) -> f64,
+) -> [Pilot; PILOTS] {
+    let mut out = [Pilot::default(); PILOTS];
+    if rpm <= 0.0 {
+        return out;
+    }
+    let per_deg = CYCLES_PER_S * 60.0 / (rpm * 360.0);
+    let from = now as f64 - 720.0 * per_deg;
+    let recent = || {
+        pulses
+            .iter()
+            .rev()
+            .take_while(|p| p.2 as f64 >= from)
+            .filter(|p| (8..12).contains(&p.0))
+    };
+    let longest = recent().map(|p| p.2 - p.1).max().unwrap_or(0) as f64;
+    // The newest as long as the longest, near enough: a pilot whose main is still to come
+    // is passed over.
+    let Some(main) = recent().find(|p| (p.2 - p.1) as f64 > 0.9 * longest) else {
+        return out;
+    };
+    let flows = |p: &(u8, u64, u64)| flows((p.2 - p.1) as f64 / CYCLES_PER_S * 1e6);
+    let before: Vec<_> = pulses
+        .iter()
+        .rev()
+        .take_while(|p| p.2 as f64 >= from - 120.0 * per_deg)
+        .filter(|p| p.0 == main.0 && p.1 < main.1 && (main.1 - p.1) as f64 <= 120.0 * per_deg)
+        .take(PILOTS)
+        .collect();
+    let total = flows(main) + before.iter().map(|p| flows(p)).sum::<f64>();
+    if total > 0.0 {
+        for (slot, p) in out.iter_mut().zip(before) {
+            *slot = Pilot {
+                ahead_deg: (main.1 - p.1) as f64 / per_deg,
+                fuel_mm3: fuel * flows(p) / total,
+            };
+        }
+    }
+    out
 }
 
 /// A big-endian float in the chip's memory.
@@ -109,6 +232,8 @@ pub struct State {
     pub physics: Option<Snapshot>,
     /// Its slow state: coolant, oil, turbine housing, exhaust sensors.
     pub thermal: Option<Thermal>,
+    /// The highest values it has given.
+    pub maxima: Option<Maxima>,
 }
 
 /// The plants and the inputs they feed.
@@ -145,6 +270,8 @@ pub struct Plants {
     /// temperatures; with [`Physics::feed`] it feeds the firmware its coolant and exhaust
     /// temperature sensors.
     pub physics: Option<Physics>,
+    /// The injectors' map, read from the flash when the physics first needs it.
+    injector: Option<Injector>,
     scv_in: &'static Input,
     egr_in: &'static Input,
     boost_in: &'static Input,
@@ -182,6 +309,7 @@ impl Plants {
             turbo: Turbo::new(),
             rail,
             physics: None,
+            injector: None,
             scv_in: input("scv-feedback").expect("scv-feedback curve"),
             egr_in: input("egr").expect("egr curve"),
             boost_in: input("boost").expect("boost curve"),
@@ -243,7 +371,9 @@ impl Plants {
         // no boost where the fuel is not known.
         let burnt = w.quantity_at.map_or(0.0, |_| quantity);
         let vgt = vgt_duty.unwrap_or(0.0) * 100.0;
-        let boost = self.rest_kpa + self.turbo.step(self.rpm, burnt, vgt, dt);
+        let table = self.turbo.step(self.rpm, burnt, vgt, dt);
+        let shaft = self.physics.as_ref().and_then(|p| p.shaft);
+        let boost = self.rest_kpa + shaft.map_or(table, |s| s.boost_kpa);
         m.chip.adc.input[self.boost_in.channel] = self.boost_in.code(boost);
         let maf = if self.rpm > 0.0 {
             let g = crate::air::fresh_air_g_per_s(self.rpm, boost, self.intake_c, egr);
@@ -252,23 +382,36 @@ impl Plants {
         } else {
             0.0
         };
+        if self.physics.is_some() && self.injector.is_none() {
+            // Once: the descriptor is the release's, so it reads or it never will.
+            self.injector = w.injection_time_at.and_then(|at| Injector::read(m, at));
+        }
         if let Some(ph) = self.physics.as_mut() {
             let soi = w
                 .soi_asked_at
                 .map(|a| f32_at(m, a))
                 .filter(|v| v.is_finite() && (-30.0..60.0).contains(v));
-            let inputs = crate::physics::Inputs {
-                rpm: self.rpm,
-                fuel_mm3: burnt,
-                soi_btdc: soi,
-                manifold_kpa: boost,
-                baro_kpa: self.rest_kpa,
-                ambient_c: ph.ambient_c,
-                air_g_s: maf,
-                egr_share: crate::air::egr_fraction(egr),
-                rail_mpa: if rail.is_finite() { rail } else { 30.0 },
-                coolant_c: ph.thermal.coolant_c,
-            };
+            let inputs =
+                crate::physics::Inputs {
+                    rpm: self.rpm,
+                    fuel_mm3: burnt,
+                    soi_btdc: soi,
+                    manifold_kpa: boost,
+                    baro_kpa: self.rest_kpa,
+                    ambient_c: ph.ambient_c,
+                    air_g_s: maf,
+                    egr_share: crate::air::egr_fraction(egr),
+                    rail_mpa: if rail.is_finite() { rail } else { 30.0 },
+                    coolant_c: ph.thermal.coolant_c,
+                    pilots: pilots(&m.chip.atu.pulses, m.cpu.cycles, self.rpm, burnt, &|us| {
+                        match &self.injector {
+                            Some(i) if rail.is_finite() => i.fuel(us, rail),
+                            _ => (us - DEAD_US).max(0.0),
+                        }
+                    }),
+                    vgt_pct: vgt,
+                    back_kpa: None,
+                };
             let known = self.rpm > 0.0 && w.quantity_at.is_some() && burnt.is_finite();
             ph.step(known.then_some(&inputs), kmh, dt);
             if ph.feed {
@@ -297,6 +440,53 @@ impl Plants {
             kmh,
             physics: self.physics.as_ref().and_then(|p| p.latest),
             thermal: self.physics.as_ref().map(|p| p.thermal),
+            maxima: self.physics.as_ref().map(|p| p.maxima),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pilots_come_from_the_pulses() {
+        // As measured on AX36 at 2500 rpm: 526 µs, then 1795 µs 2582 µs later.
+        let us = |t: f64| (t * CYCLES_PER_S / 1e6) as u64;
+        let mut pulses = std::collections::VecDeque::new();
+        for (out, t) in [(8u8, 0.0), (10, 12_000.0), (11, 24_000.0)] {
+            pulses.push_back((out, us(t), us(t + 526.0)));
+            pulses.push_back((out, us(t + 2582.0), us(t + 4377.0)));
+        }
+        // A pilot whose main has not come yet.
+        pulses.push_back((9, us(36_000.0), us(36_526.0)));
+        let flows = |us: f64| (us - 300.0).max(0.0);
+        let p = pilots(&pulses, us(36_600.0), 2500.0, 40.0, &flows);
+        assert!((p[0].ahead_deg - 38.7).abs() < 0.1, "{p:?}");
+        assert!(
+            (p[0].fuel_mm3 - 40.0 * 226.0 / 1721.0).abs() < 0.05,
+            "{p:?}"
+        );
+        assert_eq!(p[1], Pilot::default());
+        // Long after the last pulse there are none.
+        assert_eq!(
+            pilots(&pulses, us(400_000.0), 2500.0, 40.0, &flows)[0],
+            Pilot::default()
+        );
+    }
+
+    #[test]
+    fn the_injectors_map_gives_back_the_fuel() {
+        let i = Injector {
+            rail: vec![50.0, 100.0],
+            fuel: vec![0.0, 10.0, 50.0],
+            ms: vec![0.3, 0.2, 0.7, 0.5, 1.5, 1.1],
+        };
+        assert!((i.fuel(700.0, 50.0) - 10.0).abs() < 1e-9);
+        assert!((i.fuel(600.0, 75.0) - 10.0).abs() < 1e-9);
+        assert!((i.fuel(800.0, 100.0) - 30.0).abs() < 1e-9);
+        assert_eq!(i.fuel(100.0, 100.0), 0.0);
+        // Past the last row it goes on along it.
+        assert!(i.fuel(1250.0, 100.0) > 50.0);
     }
 }
