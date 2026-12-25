@@ -20,12 +20,15 @@ pub use touched::TouchedOptions;
 
 use board::Eeprom;
 use sh2e::{Cpu, Vector};
-use sh7059::{Machine, Region, Sh7059, region};
+use sh7059::{Machine, Model, Region, Sh7059};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
 /// Usage text.
 pub const USAGE: &str = "\
+chip selection: info, disasm and trace accept --chip sh7058|sh7059 (default sh7059).
+SH7058 runs a bare chip: 1 MB flash, no Astra board or simulated engine.
+
 usage: sh705x info  --flash <flash.bin> [--eeprom <eeprom.bin>]
        sh705x disasm --flash <flash.bin> --from <addr> [--count <instructions>]
        sh705x obd   --flash <flash.bin> [--eeprom <eeprom.bin>] [--boot <instructions>]
@@ -170,7 +173,7 @@ commands:
           the MAF reads what it draws, and the SCV and EGR loops close as in actuators;
           every --step-us (1000) µs over --millis (5000). Prints speed, the idle target,
           torque, fuel asked for and air flow, and where the speed settles
-  trace   run from reset with peripheral registers as plain storage, optionally forcing
+  trace   run from reset with modelled peripherals, optionally forcing
           status bits as phase 0 did, and write every register access to --out as
           'pc R|W addr size value' (hex). Prints instructions, cycles and speed.
           --no-address-errors makes misaligned accesses go through, as in Ghidra's
@@ -188,6 +191,8 @@ pub enum Command {
     Help,
     /// Load and describe the images.
     Info {
+        /// Selected microcontroller.
+        model: Model,
         /// Path to the flash image.
         flash: PathBuf,
         /// Path to the EEPROM image, if any.
@@ -230,6 +235,8 @@ pub enum Command {
     Flashmap(FlashmapOptions),
     /// Disassemble the flash.
     Disasm {
+        /// Selected microcontroller.
+        model: Model,
         /// Path to the flash image.
         flash: PathBuf,
         /// First address.
@@ -432,6 +439,8 @@ fn parse_ecu(
 /// Options of the `trace` command.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TraceOptions {
+    /// Selected microcontroller.
+    pub model: Model,
     /// Path to the flash image.
     pub flash: PathBuf,
     /// Instructions to run, delay slots included.
@@ -460,6 +469,55 @@ fn hex(s: &str) -> Result<u32, String> {
 
 /// Parses the arguments that follow the program name.
 pub fn parse(args: &[String]) -> Result<Command, String> {
+    let mut args = args.to_vec();
+    let mut model = Model::Sh7059;
+    let mut selected = false;
+    while let Some(i) = args.iter().position(|a| a == "--chip") {
+        if !matches!(
+            args.first().map(String::as_str),
+            Some("info" | "disasm" | "trace")
+        ) {
+            return Err("--chip is supported by info, disasm and trace".into());
+        }
+        if selected {
+            return Err("--chip may only be given once".into());
+        }
+        model = args
+            .get(i + 1)
+            .ok_or("--chip needs sh7058 or sh7059")?
+            .parse()?;
+        args.drain(i..=i + 1);
+        selected = true;
+    }
+    let mut command = parse_default(&args)?;
+    match &mut command {
+        Command::Info {
+            model: chip,
+            eeprom,
+            ..
+        } => {
+            *chip = model;
+            if model == Model::Sh7058 && eeprom.is_some() {
+                return Err("SH7058 bare-chip mode has no Astra EEPROM board".into());
+            }
+        }
+        Command::Disasm { model: chip, .. } => *chip = model,
+        Command::Trace(o) => {
+            o.model = model;
+            if model == Model::Sh7058
+                && (o.eeprom.is_some()
+                    || o.eeprom_out.is_some()
+                    || args.iter().any(|a| a == "--eeprom-layout"))
+            {
+                return Err("SH7058 bare-chip mode does not accept Astra EEPROM options".into());
+            }
+        }
+        _ => {}
+    }
+    Ok(command)
+}
+
+fn parse_default(args: &[String]) -> Result<Command, String> {
     let Some((cmd, rest)) = args.split_first() else {
         return Ok(Command::Help);
     };
@@ -478,7 +536,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 *slot = Some(PathBuf::from(value));
             }
             let flash = flash.ok_or("info needs --flash <flash.bin>")?;
-            Ok(Command::Info { flash, eeprom })
+            Ok(Command::Info {
+                model: Model::Sh7059,
+                flash,
+                eeprom,
+            })
         }
         "obd" => {
             let (o, args) = parse_ecu("obd", rest, &mut |_, _| Ok(false))?;
@@ -962,6 +1024,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 }
             }
             Ok(Command::Disasm {
+                model: Model::Sh7059,
                 flash: flash.ok_or("disasm needs --flash <flash.bin>")?,
                 from: from.ok_or("disasm needs --from <addr>")? & !1,
                 count,
@@ -1018,6 +1081,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
             let flash = flash.ok_or("trace needs --flash <flash.bin>")?;
             Ok(Command::Trace(TraceOptions {
+                model: Model::Sh7059,
                 flash,
                 max,
                 force,
@@ -1060,8 +1124,8 @@ fn read(path: &PathBuf) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn region_name(addr: u32) -> &'static str {
-    match region(addr) {
+fn region_name(model: Model, addr: u32) -> &'static str {
+    match model.spec().region(addr) {
         Region::Rom(_) => "flash ROM",
         Region::Ram(_) => "RAM",
         Region::Io(_) => "peripheral registers",
@@ -1073,9 +1137,18 @@ fn region_name(addr: u32) -> &'static str {
 pub fn run(cmd: &Command) -> Result<String, String> {
     match cmd {
         Command::Help => Ok(USAGE.to_string()),
-        Command::Info { flash, eeprom } => info(flash, eeprom.as_ref()),
+        Command::Info {
+            model,
+            flash,
+            eeprom,
+        } => info(*model, flash, eeprom.as_ref()),
         Command::Trace(opts) => trace(opts),
-        Command::Disasm { flash, from, count } => disasm(flash, *from, *count),
+        Command::Disasm {
+            model,
+            flash,
+            from,
+            count,
+        } => disasm(*model, flash, *from, *count),
         Command::Obd(o, args) => obd(o, args),
         Command::Serve(o, port, flat_out) => serve(o, *port, *flat_out),
         Command::Sm3(o, bind, port) => sm3(o, bind, *port),
@@ -1097,6 +1170,7 @@ pub fn run(cmd: &Command) -> Result<String, String> {
 
 fn trace(opts: &TraceOptions) -> Result<String, String> {
     let TraceOptions {
+        model,
         flash,
         max,
         force,
@@ -1110,9 +1184,10 @@ fn trace(opts: &TraceOptions) -> Result<String, String> {
     } = opts;
     let (max, address_errors, history, out) = (*max, *address_errors, *history, out.as_ref());
     let image = read(flash)?;
-    let mut chip = Sh7059::new(&image).map_err(|e| format!("{}: {e}", flash.display()))?;
+    let mut chip =
+        Sh7059::with_model(*model, &image).map_err(|e| format!("{}: {e}", flash.display()))?;
     for &(a, m) in force.iter() {
-        if !matches!(region(a), Region::Io(_)) {
+        if !matches!(chip.region(a), Region::Io(_)) {
             return Err(format!("--force {a:#010X}: not a peripheral register"));
         }
         chip.force_bits(a, m);
@@ -1134,7 +1209,9 @@ fn trace(opts: &TraceOptions) -> Result<String, String> {
         }
         board::wire_eeproms(&mut chip, &e, *layout);
     }
-    board::wire_status(&mut chip);
+    if *model == Model::Sh7059 {
+        board::wire_status(&mut chip);
+    }
     let mut m = Machine::new(chip, address_errors);
     // The last steps before the first exception, to say where it came from.
     let mut recent = std::collections::VecDeque::with_capacity(32);
@@ -1163,6 +1240,8 @@ fn trace(opts: &TraceOptions) -> Result<String, String> {
         cpu,
         mut chip,
         interrupts,
+        reset_count,
+        last_reset,
         ..
     } = m;
 
@@ -1208,6 +1287,28 @@ fn trace(opts: &TraceOptions) -> Result<String, String> {
     )
     .unwrap();
     writeln!(o, "unverified paths: {:?}", cpu.unverified).unwrap();
+    if *model == Model::Sh7058 {
+        writeln!(
+            o,
+            "chip {} · watchdog resets {} (last {:?}) · unsupported accesses {}",
+            model.name(),
+            reset_count,
+            last_reset,
+            chip.unsupported_accesses
+        )
+        .unwrap();
+        for a in &chip.unsupported {
+            writeln!(
+                o,
+                "unsupported {:08X} {} {:08X} {}",
+                a.pc,
+                if a.write { "W" } else { "R" },
+                a.addr,
+                a.size
+            )
+            .unwrap();
+        }
+    }
     let taken: Vec<String> = interrupts
         .iter()
         .enumerate()
@@ -1576,13 +1677,14 @@ fn sm3(o: &EcuOptions, bind: &str, port: u16) -> Result<String, String> {
     Ok(String::new())
 }
 
-fn disasm(flash: &PathBuf, from: u32, count: u32) -> Result<String, String> {
+fn disasm(model: Model, flash: &PathBuf, from: u32, count: u32) -> Result<String, String> {
     let image = read(flash)?;
-    let mut chip = Sh7059::new(&image).map_err(|e| format!("{}: {e}", flash.display()))?;
+    let mut chip =
+        Sh7059::with_model(model, &image).map_err(|e| format!("{}: {e}", flash.display()))?;
     let mut o = String::new();
     for k in 0..count {
         let pc = from.wrapping_add(2 * k);
-        if !matches!(region(pc), Region::Rom(_)) {
+        if !matches!(chip.region(pc), Region::Rom(_)) {
             break;
         }
         let code = sh2e::Bus::read16(&mut chip, pc);
@@ -1597,12 +1699,17 @@ fn disasm(flash: &PathBuf, from: u32, count: u32) -> Result<String, String> {
     Ok(o)
 }
 
-fn info(flash: &PathBuf, eeprom: Option<&PathBuf>) -> Result<String, String> {
+fn info(model: Model, flash: &PathBuf, eeprom: Option<&PathBuf>) -> Result<String, String> {
+    if model == Model::Sh7058 && eeprom.is_some() {
+        return Err("SH7058 bare-chip mode has no Astra EEPROM board".into());
+    }
     let image = read(flash)?;
-    let mut chip = Sh7059::new(&image).map_err(|e| format!("{}: {e}", flash.display()))?;
+    let mut chip =
+        Sh7059::with_model(model, &image).map_err(|e| format!("{}: {e}", flash.display()))?;
     let mut out = String::new();
     let o = &mut out;
 
+    writeln!(o, "chip    {}", model.name()).unwrap();
     writeln!(o, "flash   {}  {} bytes", flash.display(), image.len()).unwrap();
     writeln!(o, "vectors").unwrap();
     for (v, what) in [
@@ -1616,7 +1723,7 @@ fn info(flash: &PathBuf, eeprom: Option<&PathBuf>) -> Result<String, String> {
             o,
             "  {}  {what}  0x{value:08X}  {}",
             v as u32,
-            region_name(value)
+            region_name(model, value)
         )
         .unwrap();
     }
@@ -1631,14 +1738,14 @@ fn info(flash: &PathBuf, eeprom: Option<&PathBuf>) -> Result<String, String> {
     .unwrap();
 
     let mut problems = Vec::new();
-    if !matches!(region(cpu.pc), Region::Rom(_)) || cpu.pc % 2 != 0 {
+    if !matches!(chip.region(cpu.pc), Region::Rom(_)) || cpu.pc % 2 != 0 {
         problems.push(format!(
             "reset PC 0x{:08X} is not an even flash address",
             cpu.pc
         ));
     }
     // The stack grows down: the initial SP may be the address just past the end of RAM.
-    if !matches!(region(cpu.r[15].wrapping_sub(4)), Region::Ram(_)) || cpu.r[15] % 4 != 0 {
+    if !matches!(chip.region(cpu.r[15].wrapping_sub(4)), Region::Ram(_)) || cpu.r[15] % 4 != 0 {
         problems.push(format!(
             "reset SP 0x{:08X} does not point into RAM",
             cpu.r[15]
