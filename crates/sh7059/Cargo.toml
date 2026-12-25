@@ -1,6 +1,6 @@
 [package]
 name = "sh7059"
-description = "Renesas SH7059 microcontroller: memory map and on-chip peripherals around an SH-2E core"
+description = "Renesas SH7058/SH7059 microcontrollers: memory map and on-chip peripherals around an SH-2E core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
