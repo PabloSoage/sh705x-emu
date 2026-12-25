@@ -26,7 +26,7 @@ mod runtime;
 
 use std::path::Path;
 
-use sh7059::{AotEngine, Machine, Sh7059};
+use sh7059::{AotEngine, Machine, Model, Sh7059};
 
 pub use abi::{ABI_VERSION, rom_hash};
 pub use build_so::{Target, clang, ndk_clang};
@@ -42,6 +42,17 @@ pub fn compile(m: &mut Machine, warmup: u64, out: &Path) -> Result<String, Strin
     compile_for(m, warmup, out, Target::Host)
 }
 
+/// The generated code has the SH7059's memory map built in: any other chip is refused.
+fn supported(chip: &Sh7059) -> Result<(), String> {
+    match chip.model() {
+        Model::Sh7059 => Ok(()),
+        m => Err(format!(
+            "native code is for the SH7059 only, not {}",
+            m.name()
+        )),
+    }
+}
+
 /// [`compile`], for `target`: an Android phone's library is built here with the NDK.
 pub fn compile_for(
     m: &mut Machine,
@@ -49,6 +60,7 @@ pub fn compile_for(
     out: &Path,
     target: Target,
 ) -> Result<String, String> {
+    supported(&m.chip)?;
     m.enable_coverage();
     m.run(warmup);
     let covered = m.covered();
@@ -59,6 +71,7 @@ pub fn compile_for(
 
 /// Opens a library built by [`compile`] for the flash in `chip`.
 pub fn load(path: &Path, chip: &Sh7059) -> Result<AotRuntime, String> {
+    supported(chip)?;
     let lib = abi::AotLibrary::load(path)?;
     AotRuntime::new(lib, chip)
 }

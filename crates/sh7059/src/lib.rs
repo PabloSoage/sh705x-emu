@@ -1,6 +1,6 @@
-//! The Renesas SH7059 microcontroller around an SH-2E core.
+//! Shared Renesas SH7058/SH7059 microcontroller models around an SH-2E core.
 //!
-//! Address map in on-chip ROM enabled mode (manual REJ09B0177-0500, table 9.4):
+//! SH7059 address map in on-chip ROM enabled mode (REJ09B0177-0500, table 9.4):
 //!
 //! | Range | Contents |
 //! |---|---|
@@ -12,6 +12,9 @@
 //! Table 9.4 prints the RAM start as H'FFFF8000, which would be 16 KB, not the 80 KB it
 //! states; the same table reserves everything up to H'FFFE7FFF, and the flash chapter
 //! gives H'FFFE8000–H'FFFFBFFF. That is the range used here.
+//!
+//! The original SH7058 has 1 MB flash and RAM at FFFF0000–FFFFBFFF
+//! (REJ09B0046-0300H, table 9.3). Select [`Model::Sh7058`] explicitly; see [`sh7058`].
 
 pub mod adc;
 pub mod atu;
@@ -21,9 +24,13 @@ pub mod dmac;
 pub mod hcan;
 pub mod intc;
 mod machine;
+mod model;
 pub mod pins;
 pub mod sci;
+pub mod sh7058;
+pub mod sh7059;
 pub mod wdt;
+pub use model::{ChipSpec, Model};
 
 pub use machine::{AotEngine, Call, Coverage, Machine, Probes, Stop};
 use sh2e::Bus;
@@ -32,11 +39,11 @@ use std::fmt;
 /// Start of the on-chip flash ROM.
 pub const ROM_BASE: u32 = 0x0000_0000;
 /// Size of the on-chip flash ROM: 1.5 MB.
-pub const ROM_SIZE: usize = 0x18_0000;
+pub const ROM_SIZE: usize = sh7059::ROM_SIZE;
 /// Start of the on-chip RAM.
-pub const RAM_BASE: u32 = 0xFFFE_8000;
+pub const RAM_BASE: u32 = sh7059::RAM_BASE;
 /// Size of the on-chip RAM: 80 KB.
-pub const RAM_SIZE: usize = 0x1_4000;
+pub const RAM_SIZE: usize = sh7059::RAM_SIZE;
 /// Start of the on-chip peripheral register area.
 pub const IO_BASE: u32 = 0xFFFF_C000;
 /// Size of the on-chip peripheral register area: 16 KB.
@@ -61,11 +68,29 @@ pub enum ImageError {
         /// Bytes in the image given.
         actual: usize,
     },
+    /// Image does not match an explicitly selected chip.
+    ModelSize {
+        /// Selected chip.
+        model: Model,
+        /// Bytes supplied.
+        actual: usize,
+    },
 }
 
 impl fmt::Display for ImageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ImageError::ModelSize { model, actual } => write!(
+                f,
+                "flash image is {actual} bytes; {} flash is {} bytes ({})",
+                model.name(),
+                model.spec().rom_size,
+                if *model == Model::Sh7059 {
+                    "1.5 MB"
+                } else {
+                    "1 MB"
+                }
+            ),
             ImageError::WrongSize { actual } => write!(
                 f,
                 "flash image is {actual} bytes; an SH7059 flash is {ROM_SIZE} bytes (1.5 MB)"
@@ -92,16 +117,7 @@ pub enum Region {
 /// Which region holds `addr`.
 #[inline(always)]
 pub fn region(addr: u32) -> Region {
-    // RAM first: most data accesses go there.
-    if (RAM_BASE..IO_BASE).contains(&addr) {
-        Region::Ram((addr - RAM_BASE) as usize)
-    } else if addr < ROM_BASE + ROM_SIZE as u32 {
-        Region::Rom((addr - ROM_BASE) as usize)
-    } else if addr >= IO_BASE {
-        Region::Io((addr - IO_BASE) as usize)
-    } else {
-        Region::Unmapped
-    }
+    Model::Sh7059.spec().region(addr)
 }
 
 /// Frames of other nodes kept in [`Sh7059::heard`] for a listener that does not read
@@ -182,10 +198,10 @@ pub const MAX_WIRES: usize = 16;
 /// misaligned access can do that, and the CPU raises an address error before making one
 /// unless that is turned off.
 #[inline(always)]
-fn fit(r: Region, n: usize) -> Region {
+fn fit(spec: ChipSpec, r: Region, n: usize) -> Region {
     match r {
-        Region::Rom(o) if o + n > ROM_SIZE => Region::Unmapped,
-        Region::Ram(o) if o + n > RAM_SIZE => Region::Unmapped,
+        Region::Rom(o) if o + n > spec.rom_size => Region::Unmapped,
+        Region::Ram(o) if o + n > spec.ram_size => Region::Unmapped,
         Region::Io(o) if o + n > IO_SIZE => Region::Unmapped,
         r => r,
     }
@@ -240,11 +256,21 @@ fn periph_at(addr: u32) -> Option<Periph> {
     }
 }
 
+/// Historical name for the shared chip model; `new` defaults to SH7059.
+pub type Sh7059 = Chip;
+
 /// The chip: flash, RAM and the peripheral register area.
 ///
 /// Peripheral registers are plain storage for now: they read back what was written.
 /// Each peripheral model replaces its part of that area as it is written.
-pub struct Sh7059 {
+pub struct Chip {
+    model: Model,
+    /// First RAM address of the model, kept here for the fast path.
+    ram_base: u32,
+    /// Unsupported accesses, first 64 distinct PC/address/direction/width combinations.
+    pub unsupported: Vec<IoAccess>,
+    /// Number of accesses to unimplemented blocks or detectable unsupported modes.
+    pub unsupported_accesses: u64,
     rom: Box<[u8]>,
     /// The flash decoded, one entry per halfword, for instruction fetches. The flash
     /// never changes while running (writes to it are ignored), so neither does this;
@@ -314,7 +340,7 @@ pub struct Sh7059 {
     pub next_event: u64,
 }
 
-impl Sh7059 {
+impl Chip {
     /// A chip with the given flash image; RAM and registers start at zero.
     pub fn new(flash: &[u8]) -> Result<Self, ImageError> {
         if flash.len() != ROM_SIZE {
@@ -322,13 +348,29 @@ impl Sh7059 {
                 actual: flash.len(),
             });
         }
+        Self::with_model(Model::Sh7059, flash)
+    }
+
+    /// Constructs an explicitly selected chip in on-chip ROM enabled mode.
+    pub fn with_model(model: Model, flash: &[u8]) -> Result<Self, ImageError> {
+        let spec = model.spec();
+        if flash.len() != spec.rom_size {
+            return Err(ImageError::ModelSize {
+                model,
+                actual: flash.len(),
+            });
+        }
         Ok(Self {
+            model,
+            ram_base: spec.ram_base,
+            unsupported: Vec::new(),
+            unsupported_accesses: 0,
             rom: flash.into(),
             decoded: flash
                 .chunks_exact(2)
                 .map(|w| sh2e::predecode(u16::from_be_bytes([w[0], w[1]])))
                 .collect(),
-            ram: vec![0; RAM_SIZE].into_boxed_slice(),
+            ram: vec![0; spec.ram_size].into_boxed_slice(),
             io: vec![0; IO_SIZE].into_boxed_slice(),
             io_force: vec![0; IO_SIZE].into_boxed_slice(),
             inputs: Vec::new(),
@@ -341,7 +383,7 @@ impl Sh7059 {
             rom_writes: 0,
             now: 0,
             cmt: cmt::Cmt::default(),
-            wdt: wdt::Wdt::default(),
+            wdt: wdt::Wdt::new(model == Model::Sh7058),
             sci: sci::Sci::default(),
             adc: adc::Adc::default(),
             atu: atu::Atu::default(),
@@ -362,8 +404,24 @@ impl Sh7059 {
             // board drives the pin is not known: it is taken as high [SUP].
             chip.io_force[(intc::ICR - IO_BASE) as usize] |= 0x80;
             chip.reset_registers();
+            chip.hcan.allow_prohibited_mailbox = model == Model::Sh7059;
             chip
         })
+    }
+
+    /// Selected microcontroller.
+    pub fn model(&self) -> Model {
+        self.model
+    }
+
+    /// Memory and clock specification.
+    pub fn spec(&self) -> ChipSpec {
+        self.model.spec()
+    }
+
+    /// Classifies an address for the selected chip.
+    pub fn region(&self, addr: u32) -> Region {
+        self.spec().region(addr)
     }
 
     /// Wires a port pin to the peer of an SCI channel, which hears its current level at
@@ -372,7 +430,7 @@ impl Sh7059 {
     pub fn wire(&mut self, w: Wire) {
         assert!(self.wires.len() < MAX_WIRES, "at most {MAX_WIRES} wires");
         assert!(
-            matches!(region(w.reg), Region::Io(o) if o + 2 <= IO_SIZE) && w.bit < 16,
+            matches!(self.region(w.reg), Region::Io(o) if o + 2 <= IO_SIZE) && w.bit < 16,
             "wire: {:#010X} bit {} is not a 16-bit peripheral register bit",
             w.reg,
             w.bit
@@ -389,6 +447,14 @@ impl Sh7059 {
 
     /// Stores a write to a plain register, telling SCI peers about wired pins it changes.
     fn write_plain<const N: usize>(&mut self, addr: u32, o: usize, bytes: [u8; N]) {
+        if self.model == Model::Sh7058 && (HUDI_SDIR..HUDI_SDIR + 4).contains(&addr) {
+            for (i, value) in bytes.into_iter().enumerate() {
+                if addr + i as u32 == HUDI_SDIR + 3 {
+                    self.io[o + i] = (self.io[o + i] & !1) | (value & 1);
+                }
+            }
+            return;
+        }
         let touched = self
             .wires
             .iter()
@@ -415,9 +481,15 @@ impl Sh7059 {
     /// nothing is traced or watched. Counters read as they were last stored. Unmapped
     /// space reads 0.
     pub fn peek(&self, addr: u32) -> u8 {
-        match region(addr) {
+        match self.region(addr) {
             Region::Rom(o) => self.rom[o],
             Region::Ram(o) => self.ram[o],
+            Region::Io(_)
+                if self.model == Model::Sh7058
+                    && (wdt::BASE..=wdt::RSTCSR_READ).contains(&addr) =>
+            {
+                self.wdt.peek(self.now, addr)
+            }
             Region::Io(o) => self.io[o] | self.io_force[o],
             Region::Unmapped => 0,
         }
@@ -426,7 +498,7 @@ impl Sh7059 {
     /// Writes a byte of RAM, for a tool: nothing is traced or watched. Returns false (and
     /// writes nothing) outside RAM.
     pub fn poke_ram(&mut self, addr: u32, value: u8) -> bool {
-        match region(addr) {
+        match self.region(addr) {
             Region::Ram(o) => {
                 self.ram[o] = value;
                 true
@@ -439,7 +511,7 @@ impl Sh7059 {
     /// traced or watched; the word it falls in is decoded again, so code fetched from
     /// there sees the change. Returns false (and writes nothing) outside the flash.
     pub fn poke_rom(&mut self, addr: u32, value: u8) -> bool {
-        match region(addr) {
+        match self.region(addr) {
             Region::Rom(o) => {
                 self.rom[o] = value;
                 let w = o & !1;
@@ -468,12 +540,12 @@ impl Sh7059 {
         &self.rom
     }
 
-    /// On-chip 80 KB RAM slice.
+    /// The on-chip RAM.
     pub fn ram(&self) -> &[u8] {
         &self.ram
     }
 
-    /// Mutable on-chip 80 KB RAM slice.
+    /// The on-chip RAM, to write.
     pub fn ram_mut(&mut self) -> &mut [u8] {
         &mut self.ram
     }
@@ -502,7 +574,7 @@ impl Sh7059 {
     /// the peripheral area. This reproduces the phase 0 tool, which forced status bits to
     /// get past polls on peripherals that are not modelled yet.
     pub fn force_bits(&mut self, addr: u32, mask: u8) {
-        match region(addr) {
+        match self.region(addr) {
             Region::Io(o) => self.io_force[o] |= mask,
             _ => panic!("force_bits: {addr:#010X} is not a peripheral register"),
         }
@@ -535,12 +607,12 @@ impl Sh7059 {
     fn read<const N: usize>(&mut self, addr: u32) -> [u8; N] {
         // RAM first: most data accesses go there.
         if self.watch.is_none() {
-            let ram = addr.wrapping_sub(RAM_BASE) as usize;
-            if ram + N <= RAM_SIZE {
+            let ram = addr.wrapping_sub(self.ram_base) as usize;
+            if ram.checked_add(N).is_some_and(|end| end <= self.ram.len()) {
                 return self.ram[ram..ram + N].try_into().expect("N bytes");
             }
             let rom = addr.wrapping_sub(ROM_BASE) as usize;
-            if rom + N <= ROM_SIZE {
+            if rom + N <= self.rom.len() {
                 return self.rom[rom..rom + N].try_into().expect("N bytes");
             }
         }
@@ -551,10 +623,23 @@ impl Sh7059 {
     #[inline(never)]
     fn read_any<const N: usize>(&mut self, addr: u32) -> [u8; N] {
         let mut out = [0; N];
-        match fit(region(addr), N) {
+        match fit(self.spec(), self.region(addr), N) {
             Region::Rom(o) => out.copy_from_slice(&self.rom[o..o + N]),
             Region::Ram(o) => out.copy_from_slice(&self.ram[o..o + N]),
             Region::Io(o) => {
+                if self.model == Model::Sh7058 && (wdt::BASE..=wdt::RSTCSR_READ).contains(&addr) {
+                    if N == 1 {
+                        out[0] = self.wdt.read(self.now, addr);
+                    } else {
+                        self.unsupported_access(false, addr, &out);
+                    }
+                    self.update_interrupts();
+                    self.record(false, addr, &out);
+                    if let Some(w) = self.watch.as_mut() {
+                        w.check(self.trace_pc, self.instruction, addr, &out, false);
+                    }
+                    return out;
+                }
                 match periph_at(addr) {
                     Some(Periph::Atu) => self.atu.store(self.now, &mut self.io),
                     Some(Periph::Dmac) => self.dma_catch_up(),
@@ -572,6 +657,7 @@ impl Sh7059 {
                 if !self.inputs.is_empty() {
                     self.drive_inputs(addr, &mut out);
                 }
+                self.check_support(false, addr, &out);
                 self.record(false, addr, &out);
             }
             Region::Unmapped => self.unmapped_accesses += 1,
@@ -585,8 +671,8 @@ impl Sh7059 {
     #[inline(always)]
     fn write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) {
         if self.watch.is_none() && self.ram_hold.is_empty() {
-            let ram = addr.wrapping_sub(RAM_BASE) as usize;
-            if ram + N <= RAM_SIZE {
+            let ram = addr.wrapping_sub(self.ram_base) as usize;
+            if ram.checked_add(N).is_some_and(|end| end <= self.ram.len()) {
                 self.ram[ram..ram + N].copy_from_slice(&bytes);
                 return;
             }
@@ -600,7 +686,7 @@ impl Sh7059 {
         if let Some(w) = self.watch.as_mut() {
             w.check(self.trace_pc, self.instruction, addr, &bytes, true);
         }
-        match fit(region(addr), N) {
+        match fit(self.spec(), self.region(addr), N) {
             Region::Rom(_) => self.rom_writes += 1,
             Region::Ram(o) => {
                 self.ram[o..o + N].copy_from_slice(&bytes);
@@ -611,7 +697,15 @@ impl Sh7059 {
                 }
             }
             Region::Io(o) => {
-                if periph_at(addr) == Some(Periph::Atu) {
+                self.check_support(true, addr, &bytes);
+                if self.model == Model::Sh7058 && (wdt::BASE..=wdt::RSTCSR_READ).contains(&addr) {
+                    if N == 2 {
+                        self.wdt.write(self.now, addr, &bytes);
+                    } else {
+                        self.unsupported_access(true, addr, &bytes);
+                    }
+                    self.update_interrupts();
+                } else if periph_at(addr) == Some(Periph::Atu) {
                     self.atu.resync(self.now, &mut self.io);
                     self.atu.store(self.now, &mut self.io);
                     let mut before = [0u8; N];
@@ -659,7 +753,12 @@ impl Sh7059 {
                     if N == 2 && bytes[0] == 0x3C {
                         let mstop1 = self.io[o + 1] & 0x02;
                         self.io[o] = 0;
-                        self.io[o + 1] = (bytes[1] & 0x0F) | mstop1;
+                        // On the SH7058 bit 7 is CKSEL, readable and writable (its 25.2.3).
+                        let writable = match self.model {
+                            Model::Sh7058 => 0x8F,
+                            Model::Sh7059 => 0x0F,
+                        };
+                        self.io[o + 1] = (bytes[1] & writable) | mstop1;
                     }
                 } else {
                     self.write_plain(addr, o, bytes);
@@ -680,7 +779,8 @@ impl Sh7059 {
         // are set by TRST, not by reset; the board is taken to assert TRST at power-up
         // [SUP]. The boot loader reads SDSR to tell the chip variant.
         let h = (HUDI_SDIR - IO_BASE) as usize;
-        self.io[h..h + 4].copy_from_slice(&[0xE0, 0x00, 0x0F, 0x01]);
+        let sdsr = self.spec().sdsr;
+        self.io[h..h + 4].copy_from_slice(&[0xE0, 0x00, (sdsr >> 8) as u8, sdsr as u8]);
         self.io[(SYSCR1 - IO_BASE) as usize] = 0x01;
         self.io[(SYSCR2 + 1 - IO_BASE) as usize] = 0x01;
         self.cmt.ch[0].cor = 0xFFFF;
@@ -690,6 +790,50 @@ impl Sh7059 {
         }
         self.atu.reset(&mut self.io);
         self.hcan.reset(&mut self.io);
+        if self.model == Model::Sh7058 {
+            for r in sh7058::REGISTERS {
+                if let Some(value) = r.reset {
+                    let offset = (r.address - IO_BASE) as usize;
+                    self.io[offset..offset + r.bytes]
+                        .copy_from_slice(&value.to_be_bytes()[4 - r.bytes..]);
+                }
+            }
+            for addr in sh7058::ADTRGR {
+                self.io[(addr - IO_BASE) as usize] = 0xFF;
+            }
+        }
+    }
+
+    /// Apply a watchdog reset to on-chip state (table 6.5, pp. 90–91).
+    /// RAM, port/PFC state, TRST-only registers and externally attached peers survive.
+    pub(crate) fn watchdog_reset(&mut self, cause: wdt::ResetCause) {
+        if cause == wdt::ResetCause::WatchdogPowerOn {
+            let ports = self.io[0x3720..0x378A].to_vec();
+            let hudi = self.io[0x37C0..0x37C8].to_vec();
+            self.io.fill(0);
+            self.cmt = cmt::Cmt::default();
+            for ch in &mut self.sci.ch {
+                let peer = std::mem::replace(&mut ch.peer, Box::new(sci::Fixed(0)));
+                *ch = sci::Channel::default();
+                ch.peer = peer;
+            }
+            let inputs = self.adc.input;
+            self.adc = adc::Adc::default();
+            self.adc.input = inputs;
+            self.atu = atu::Atu::default();
+            self.dmac = dmac::Dmac::default();
+            self.reset_registers();
+            self.io[0x3720..0x378A].copy_from_slice(&ports);
+            for addr in sh7058::ADTRGR {
+                self.io[(addr - IO_BASE) as usize] = 0xFF;
+            }
+            self.io[0x37C0..0x37C8].copy_from_slice(&hudi);
+        }
+        // CPU/MULT/FPU/INTC reset even on manual reset. WDT RSTCSR survives both.
+        let i = (intc::IPR_BASE - IO_BASE) as usize;
+        self.io[i..i + 26].fill(0);
+        self.dma_busy = false;
+        self.update_interrupts();
     }
 
     /// Copies a peripheral model's registers into the register storage before a read.
@@ -915,6 +1059,55 @@ impl Sh7059 {
             );
     }
 
+    fn check_support(&mut self, write: bool, addr: u32, bytes: &[u8]) {
+        if self.model != Model::Sh7058 {
+            return;
+        }
+        let known = periph_at(addr).is_some()
+            || (intc::IPR_BASE..=intc::ICR + 1).contains(&addr)
+            || (wdt::BASE..=wdt::RSTCSR_READ).contains(&addr)
+            || (HUDI_SDIR..HUDI_SDIR + 4).contains(&addr);
+        let unsupported_sci = if periph_at(addr) == Some(Periph::Sci) {
+            let base = sci::BASE + (addr - sci::BASE) / 8 * 8;
+            let byte = |a: u32| {
+                let written = if write {
+                    a.checked_sub(addr)
+                        .and_then(|i| bytes.get(i as usize))
+                        .copied()
+                } else {
+                    None
+                };
+                written.unwrap_or(self.io[(a - IO_BASE) as usize])
+            };
+            let (smr, scr) = (byte(base), byte(base + 2));
+            (scr & 0x30 != 0 && smr & 0x80 == 0) || scr & 0x10 != 0 && scr & 0x20 == 0
+        } else {
+            false
+        };
+        if !known || unsupported_sci {
+            self.unsupported_access(write, addr, bytes);
+        }
+    }
+
+    fn unsupported_access(&mut self, write: bool, addr: u32, bytes: &[u8]) {
+        self.unsupported_accesses += 1;
+        let access = IoAccess {
+            pc: self.trace_pc,
+            write,
+            addr,
+            size: bytes.len() as u8,
+            value: bytes.iter().fold(0, |v, b| v << 8 | *b as u32),
+        };
+        if self.unsupported.len() < 64
+            && !self
+                .unsupported
+                .iter()
+                .any(|a| (a.pc, a.write, a.addr, a.size) == (access.pc, write, addr, access.size))
+        {
+            self.unsupported.push(access);
+        }
+    }
+
     #[inline(always)]
     fn record(&mut self, write: bool, addr: u32, bytes: &[u8]) {
         if let Some(t) = self.trace.as_mut() {
@@ -930,7 +1123,7 @@ impl Sh7059 {
     }
 }
 
-impl Bus for Sh7059 {
+impl Bus for Chip {
     #[inline(always)]
     fn read8(&mut self, addr: u32) -> u8 {
         self.read::<1>(addr)[0]
@@ -960,7 +1153,7 @@ impl Bus for Sh7059 {
     #[inline(always)]
     fn fetch16(&mut self, addr: u32) -> u16 {
         let a = addr as usize;
-        if a + 1 < ROM_SIZE {
+        if a < self.rom.len().saturating_sub(1) {
             u16::from_be_bytes([self.rom[a], self.rom[a + 1]])
         } else {
             self.read16(addr)

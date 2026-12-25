@@ -2,7 +2,7 @@
 //! the chip takes the event, and pending interrupts are offered to the CPU between
 //! instructions.
 
-use crate::Sh7059;
+use crate::Chip;
 use sh2e::Cpu;
 
 /// Why [`Machine::run_until`] returned.
@@ -116,15 +116,19 @@ impl Probes {
 /// Native ahead-of-time execution engine plugged into [`Machine::run`].
 pub trait AotEngine: Send {
     /// Runs until `end_insns`, `chip.next_event()`, sleep, or an interrupt/I/O boundary.
-    fn run(&mut self, cpu: &mut Cpu, chip: &mut Sh7059, end_insns: u64);
+    fn run(&mut self, cpu: &mut Cpu, chip: &mut Chip, end_insns: u64);
 }
 
-/// An SH7059 running its firmware.
+/// A selected SH705x chip running its firmware.
 pub struct Machine {
     /// The core.
     pub cpu: Cpu,
     /// The chip around it.
-    pub chip: Sh7059,
+    pub chip: Chip,
+    /// Watchdog resets since this machine was powered on.
+    pub reset_count: u64,
+    /// Most recent internal reset cause.
+    pub last_reset: Option<crate::wdt::ResetCause>,
     /// Interrupts taken, per vector.
     pub interrupts: Box<[u64; 256]>,
     /// The priority level each vector was last taken at (0 if never).
@@ -197,13 +201,15 @@ impl Coverage {
 
 impl Machine {
     /// Powers the chip on: the CPU takes its reset vectors from the flash.
-    pub fn new(mut chip: Sh7059, address_errors: bool) -> Self {
+    pub fn new(mut chip: Chip, address_errors: bool) -> Self {
         let mut cpu = Cpu::new();
         cpu.address_errors = address_errors;
         cpu.power_on_reset(&mut chip);
         Self {
             cpu,
             chip,
+            reset_count: 0,
+            last_reset: None,
             interrupts: Box::new([0; 256]),
             interrupt_levels: Box::new([0; 256]),
             breakpoints: Vec::new(),
@@ -278,6 +284,7 @@ impl Machine {
     /// Takes the pending interrupt if the CPU accepts it now. Returns the request level.
     #[inline(always)]
     fn take_interrupt(&mut self) -> u32 {
+        self.service_reset();
         let (level, vector) = self.chip.pending;
         if level != 0 && self.cpu.accepts_interrupt(level) {
             self.cpu.interrupt(&mut self.chip, level, vector);
@@ -299,7 +306,10 @@ impl Machine {
             }
             self.cpu.cycles = self.cpu.cycles.max(self.chip.next_event);
         } else {
-            if self.chip.trace.is_some() || self.chip.watch.is_some() {
+            if self.chip.trace.is_some()
+                || self.chip.watch.is_some()
+                || self.chip.model() == crate::Model::Sh7058
+            {
                 self.chip.trace_pc = self.cpu.pc;
                 self.chip.instruction = self.cpu.instructions;
             }
@@ -313,7 +323,37 @@ impl Machine {
             self.chip.now = self.cpu.cycles;
             self.chip.advance();
         }
+        self.service_reset();
         true
+    }
+
+    /// Highest-priority reset, serviced before another instruction or interrupt.
+    fn service_reset(&mut self) {
+        let Some((cause, until)) = self.chip.wdt.reset.take() else {
+            return;
+        };
+        let cycles = self.cpu.cycles.max(until);
+        let instructions = self.cpu.instructions;
+        let exceptions = self.cpu.exceptions;
+        self.chip.now = cycles;
+        self.chip.watchdog_reset(cause);
+        if cause == crate::wdt::ResetCause::WatchdogManual {
+            // Retained timers advance while the core is held in reset.
+            self.chip.advance();
+        }
+        match cause {
+            crate::wdt::ResetCause::WatchdogPowerOn => self.cpu.power_on_reset(&mut self.chip),
+            crate::wdt::ResetCause::WatchdogManual => self.cpu.manual_reset(&mut self.chip),
+        }
+        self.cpu.cycles = cycles;
+        self.cpu.instructions = instructions;
+        self.cpu.exceptions = exceptions;
+        self.resume = None;
+        if let Some(probes) = self.probes.as_mut() {
+            probes.pending.clear();
+        }
+        self.reset_count += 1;
+        self.last_reset = Some(cause);
     }
 
     /// Whether [`Machine::run_until`] runs the firmware natively now: `None` without a
@@ -355,8 +395,10 @@ impl Machine {
                 return;
             }
         }
-        let debugging =
-            self.chip.trace.is_some() || self.chip.watch.is_some() || self.coverage.is_some();
+        let debugging = self.chip.trace.is_some()
+            || self.chip.watch.is_some()
+            || self.coverage.is_some()
+            || self.chip.model() == crate::Model::Sh7058;
         let probing = self.probes.is_some();
         let (entries, mut waiting) = self.probe_state();
         // The entries' span, so most instructions are passed with one comparison.
@@ -541,7 +583,7 @@ mod tests {
 
     #[test]
     fn a_cmt_interrupt_wakes_the_cpu_every_period() {
-        let mut m = Machine::new(Sh7059::new(&program()).unwrap(), true);
+        let mut m = Machine::new(Chip::new(&program()).unwrap(), true);
         // 100 counts at Pφ/8 = 3200 CPU cycles per period.
         // Bounded, so a broken interrupt path fails instead of sleeping forever.
         for _ in 0..1_000_000 {
@@ -572,8 +614,28 @@ mod tests {
     }
 
     #[test]
+    fn sh7058_runs_the_same_cmt_interrupt_program() {
+        let mut image = program();
+        image.truncate(crate::sh7058::ROM_SIZE);
+        let mut m = Machine::new(
+            Chip::with_model(crate::Model::Sh7058, &image).unwrap(),
+            true,
+        );
+        for _ in 0..1000 {
+            if m.cpu.r[8] >= 5 {
+                break;
+            }
+            assert!(m.step());
+        }
+        assert_eq!(m.cpu.r[8], 5);
+        assert_eq!(m.interrupts[192], 5);
+        assert_eq!(m.cpu.exceptions, 5);
+        assert!(m.cpu.cycles >= 5 * 3200);
+    }
+
+    #[test]
     fn breakpoints_and_watchpoints_stop_run_until() {
-        let mut m = Machine::new(Sh7059::new(&program()).unwrap(), true);
+        let mut m = Machine::new(Chip::new(&program()).unwrap(), true);
         // The handler's first instruction.
         m.breakpoints.push(0x2000);
         assert_eq!(m.run_until(1_000_000), Stop::Breakpoint);
@@ -615,7 +677,7 @@ mod tests {
 
     #[test]
     fn coverage_records_the_instructions_that_ran() {
-        let mut m = Machine::new(Sh7059::new(&program()).unwrap(), true);
+        let mut m = Machine::new(Chip::new(&program()).unwrap(), true);
         assert!(m.covered().is_empty(), "off by default");
         m.enable_coverage();
         m.breakpoints.push(0x2000);
@@ -644,7 +706,7 @@ mod tests {
     fn a_masked_interrupt_is_not_taken() {
         let mut f = program();
         f[0x1000 + 2 * 14..0x1000 + 2 * 14 + 2].copy_from_slice(&0x0009u16.to_be_bytes()); // no LDC: SR.I stays 15
-        let mut m = Machine::new(Sh7059::new(&f).unwrap(), true);
+        let mut m = Machine::new(Chip::new(&f).unwrap(), true);
         m.run(1000);
         assert_eq!(m.interrupts[192], 0);
         assert!(
@@ -673,7 +735,7 @@ mod tests {
             put16(&mut f, a, op);
         }
         f[0x1010..0x1014].copy_from_slice(&0x0009_DADCu32.to_be_bytes());
-        let mut m = Machine::new(Sh7059::new(&f).unwrap(), true);
+        let mut m = Machine::new(Chip::new(&f).unwrap(), true);
         m.probes = Some(Box::new(Probes::new(vec![0x100A])));
         assert_eq!(m.run_until(40), Stop::Count);
         let p = m.probes.as_ref().unwrap();
@@ -687,12 +749,12 @@ mod tests {
     struct Idle;
 
     impl AotEngine for Idle {
-        fn run(&mut self, _: &mut Cpu, _: &mut Sh7059, _: u64) {}
+        fn run(&mut self, _: &mut Cpu, _: &mut Chip, _: u64) {}
     }
 
     #[test]
     fn it_says_when_the_firmware_runs_natively() {
-        let mut m = Machine::new(Sh7059::new(&program()).unwrap(), true);
+        let mut m = Machine::new(Chip::new(&program()).unwrap(), true);
         assert_eq!(m.native(), None, "no native engine");
         m.aot = Some(Box::new(Idle));
         assert_eq!(m.native(), Some(true));

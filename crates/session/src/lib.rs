@@ -56,7 +56,20 @@ pub fn machine(
     eeprom: Option<&[u8]>,
     layout: board::Layout,
 ) -> Result<Machine, String> {
-    let mut chip = Sh7059::new(flash).map_err(|e| e.to_string())?;
+    machine_with_model(sh7059::Model::Sh7059, flash, eeprom, layout)
+}
+
+/// Power on a selected chip. SH7058 has no attached ECU board or engine.
+pub fn machine_with_model(
+    model: sh7059::Model,
+    flash: &[u8],
+    eeprom: Option<&[u8]>,
+    layout: board::Layout,
+) -> Result<Machine, String> {
+    if model == sh7059::Model::Sh7058 && eeprom.is_some() {
+        return Err("SH7058 bare-chip mode has no Astra EEPROM board".into());
+    }
+    let mut chip = Sh7059::with_model(model, flash).map_err(|e| e.to_string())?;
     if let Some(bytes) = eeprom {
         let e = board::Eeprom::new(bytes).map_err(|e| e.to_string())?;
         if e.len() != 4 * board::CHIP_BYTES {
@@ -64,7 +77,9 @@ pub fn machine(
         }
         board::wire_eeproms(&mut chip, &e, layout);
     }
-    wire(&mut chip);
+    if model == sh7059::Model::Sh7059 {
+        wire(&mut chip);
+    }
     Ok(Machine::new(chip, true))
 }
 
@@ -83,6 +98,14 @@ impl Engine {
         Self {
             rpm: 0.0,
             sensors: Sensors::ignition_on(),
+        }
+    }
+
+    /// Empty engine settings for a bare chip; no physical sensor curves are applied.
+    pub fn bare() -> Self {
+        Self {
+            rpm: 0.0,
+            sensors: Sensors { values: Vec::new() },
         }
     }
 
@@ -105,6 +128,9 @@ impl Engine {
 
     /// Puts every setting on the machine: A/D codes, the wheels' speed, the MAF.
     pub fn apply(&self, m: &mut Machine) {
+        if m.chip.model() == sh7059::Model::Sh7058 {
+            return;
+        }
         for (c, v) in self.sensors.codes() {
             m.chip.adc.input[c] = v;
         }
@@ -138,8 +164,19 @@ const BOOT_CYCLES: u64 = 500_000 * CYCLES_PER_US;
 /// 100 000 at 750 rpm.
 const STEP_LIMIT: usize = 50_000_000;
 
+/// Whether an ECU board and engine are attached to this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionMode {
+    /// Existing Astra board, engine and firmware tooling.
+    Astra,
+    /// Chip execution and debugging only.
+    BareChip,
+}
+
 /// The machine, the engine's settings and the plants, run together.
 pub struct Session {
+    /// Target capabilities; derived from the selected chip at construction.
+    pub mode: SessionMode,
     /// The machine.
     pub m: Machine,
     /// The engine as set: speed and sensors.
@@ -222,7 +259,18 @@ impl Session {
     /// [`Engine::apply`]), no plants.
     pub fn new(m: Machine, engine: Engine) -> Self {
         let plant_cycle = m.cpu.cycles;
+        let mode = if m.chip.model() == sh7059::Model::Sh7058 {
+            SessionMode::BareChip
+        } else {
+            SessionMode::Astra
+        };
+        let engine = if mode == SessionMode::BareChip {
+            Engine::bare()
+        } else {
+            engine
+        };
         Self {
+            mode,
             software: software::of(&m),
             m,
             engine,
@@ -244,9 +292,12 @@ impl Session {
     /// Starts tracing the maps the firmware reads (its interpolation routines found in its
     /// flash), or stops.
     pub fn trace_maps(&mut self, on: bool) {
+        if self.mode == SessionMode::BareChip {
+            return;
+        }
         if on && self.maps.is_none() {
             let chip = &self.m.chip;
-            let flash: Vec<u8> = (0..sh7059::ROM_SIZE as u32).map(|a| chip.peek(a)).collect();
+            let flash: Vec<u8> = (0..chip.rom().len() as u32).map(|a| chip.peek(a)).collect();
             let flash = Arc::new(flash);
             let mut t = MapTrace::attach(&mut self.m, maps::find_masters(&flash));
             let id = self.software.map(|s| s.id);
@@ -272,6 +323,9 @@ impl Session {
     /// parameters (see [`Session::find_names`]); kept with the maps traced, after the
     /// names already there.
     pub fn name_variables(&mut self, profile: Option<&names::Profile>) {
+        if self.mode == SessionMode::BareChip {
+            return;
+        }
         if self.maps.is_none() {
             return;
         }
@@ -286,6 +340,9 @@ impl Session {
 
     /// Adds map labels (by descriptor) to the maps traced, after those already there.
     pub fn label_maps(&mut self, labels: std::collections::BTreeMap<u32, names::Name>) {
+        if self.mode == SessionMode::BareChip {
+            return;
+        }
         if let Some(t) = &self.maps {
             t.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -302,7 +359,10 @@ impl Session {
     /// the flash's own catalogue ([`maps::catalog`]). Returns (variables, maps) named; a
     /// `CHARACTERISTIC` that is no map's cells (a single value) is not shown here.
     pub fn import_a2l(&mut self, a2l: &names::A2l) -> (usize, usize) {
-        let flash: Vec<u8> = (0..sh7059::ROM_SIZE as u32)
+        if self.mode == SessionMode::BareChip {
+            return (0, 0);
+        }
+        let flash: Vec<u8> = (0..self.m.chip.rom().len() as u32)
             .map(|a| self.m.chip.peek(a))
             .collect();
         let by_cells: std::collections::BTreeMap<u32, u32> = maps::catalog(&flash)
@@ -355,6 +415,9 @@ impl Session {
 
     /// Stops at the next lookup of a map or test of a code, or no longer.
     pub fn stop_at(&mut self, w: Option<Watch>) {
+        if self.mode == SessionMode::BareChip {
+            return;
+        }
         self.watch = w.filter(|w| !self.entries(*w).is_empty());
         self.apply_breakpoints();
     }
@@ -413,6 +476,9 @@ impl Session {
 
     /// Sets the descriptions of fault codes read from the user's own file (by code).
     pub fn describe_codes(&mut self, texts: std::collections::BTreeMap<String, String>) {
+        if self.mode == SessionMode::BareChip {
+            return;
+        }
         if let Some(t) = &self.maps
             && let Some(d) = t
                 .lock()
@@ -427,6 +493,9 @@ impl Session {
     /// Asks the ECU which fault codes it has confirmed (mode 03) and pending (07), and
     /// keeps them with the codes traced.
     pub fn read_codes(&mut self) {
+        if self.mode == SessionMode::BareChip {
+            return;
+        }
         let confirmed = self.request(&[0x03]).unwrap_or_default();
         let pending = self.request(&[0x07]).unwrap_or_default();
         if let Some(t) = &self.maps
@@ -476,6 +545,9 @@ impl Session {
     /// Sets the engine speed, rpm (0 stops it); with the engine turning on its torque,
     /// that is where the crankshaft goes on from.
     pub fn set_rpm(&mut self, rpm: f64) {
+        if self.mode == SessionMode::BareChip {
+            return;
+        }
         self.engine.rpm = rpm.max(0.0);
         self.engine.apply(&mut self.m);
         if let Some(p) = self.plants.as_mut() {
@@ -488,6 +560,9 @@ impl Session {
 
     /// Sets a sensor by key, in physical units.
     pub fn set_sensor(&mut self, key: &str, value: f64) -> Result<(), String> {
+        if self.mode == SessionMode::BareChip {
+            return Err("physical sensors require an ECU board model".into());
+        }
         self.engine.sensors.set(key, value)?;
         self.engine.apply(&mut self.m);
         Ok(())
@@ -495,6 +570,9 @@ impl Session {
 
     /// All sensors and the speed at once: ignition on and still, or idling.
     pub fn preset(&mut self, idle: bool) {
+        if self.mode == SessionMode::BareChip {
+            return;
+        }
         self.engine = if idle {
             Engine::idle()
         } else {
@@ -506,6 +584,9 @@ impl Session {
     /// Puts the plants around the ECU, or takes them away. On a release that is not known
     /// its torque is not either, and the speed stays held.
     pub fn set_plants(&mut self, mode: PlantMode) {
+        if self.mode == SessionMode::BareChip {
+            return;
+        }
         let mode = match mode {
             PlantMode::Turning if self.software.is_none() => PlantMode::Held,
             m => m,
@@ -547,6 +628,9 @@ impl Session {
     /// ([`engine::physics::CONSTANTS`]), now and for the plants put later; all of them or,
     /// with a wrong one, none.
     pub fn set_physics(&mut self, list: &str) -> Result<(), String> {
+        if self.mode == SessionMode::BareChip {
+            return Err("the engine's physics are not available on a bare chip".into());
+        }
         let mut set = Vec::new();
         for kv in list.split(',').filter(|t| !t.trim().is_empty()) {
             let (k, v) = kv
@@ -593,6 +677,9 @@ impl Session {
     /// Feeds the firmware the coolant and exhaust temperatures the engine's physics
     /// computes, or gives it back the sensors as set.
     pub fn set_physics_feed(&mut self, on: bool) {
+        if self.mode == SessionMode::BareChip {
+            return;
+        }
         self.physics_feed = on;
         if let Some(ph) = self.plants.as_mut().and_then(|p| p.physics.as_mut()) {
             ph.feed = on;
@@ -606,6 +693,9 @@ impl Session {
     /// turn at its road speed, and [`drive::WARM_UP`] later it starts. The ABS on the bus
     /// is that of the car on the road from here on.
     pub fn start_drive(&mut self, d: drive::Drive) {
+        if self.mode == SessionMode::BareChip {
+            return;
+        }
         let road = engine::bus::Road::default();
         self.m
             .chip
@@ -732,6 +822,9 @@ impl Session {
 
     /// Adds the moment to `scope` (every moment with `stepping`, else at its pace).
     pub fn sample(&self, scope: &mut scope::Scope, stepping: bool) {
+        if self.mode == SessionMode::BareChip {
+            return;
+        }
         scope.take(
             &self.m,
             self.software,
@@ -806,6 +899,44 @@ mod tests {
     /// Alone on the bus the ECU misses the ABS (U0121); with the example plugin
     /// (`plugins/abs-node`, built, in `SH705X_PLUGIN`) standing in for it, it does not,
     /// and the plugin hears the ECU and reads its engine speed. Needs `SH705X_EEPROM` too.
+    #[test]
+    fn sh7058_bare_session_does_not_attach_astra_hardware() {
+        let mut f = vec![0; sh7059::sh7058::ROM_SIZE];
+        f[..4].copy_from_slice(&0x1000u32.to_be_bytes());
+        f[4..8].copy_from_slice(&0xFFFFC000u32.to_be_bytes());
+        let m = machine_with_model(sh7059::Model::Sh7058, &f, None, board::DEFAULT_LAYOUT).unwrap();
+        assert!(m.chip.inputs.is_empty());
+        assert!(m.chip.stimulus.is_none());
+        assert!(m.chip.can_source.is_none());
+        assert_eq!(m.chip.adc.input, [0; 32]);
+        let mut s = Session::new(m, Engine::idle());
+        s.preset(true);
+        s.set_rpm(2000.0);
+        s.set_plants(PlantMode::Turning);
+        s.trace_maps(true);
+        s.read_codes();
+        s.break_on_test(Some(1));
+        assert!(s.set_sensor("coolant", 90.0).is_err());
+        s.set_physics_feed(true);
+        assert!(s.set_physics("shaft=1").is_err());
+        s.start_drive(drive::Drive::read("t,rpm,kmh\n0,800,0\n10,2000,50\n").unwrap());
+        assert!(s.drive().is_none() && s.m.chip.can_source.is_none());
+        assert_eq!(s.mode, SessionMode::BareChip);
+        assert!(s.engine.sensors.values.is_empty());
+        assert_eq!(s.m.chip.adc.input, [0; 32]);
+        assert!(s.plant.is_none() && s.maps.is_none());
+        assert!(s.watching().is_none());
+        assert!(
+            machine_with_model(
+                sh7059::Model::Sh7058,
+                &f,
+                Some(&[0; 8192]),
+                board::DEFAULT_LAYOUT
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn a_plugin_stands_in_for_a_node_on_the_bus() {
         let read = |k: &str| std::env::var(k).ok().and_then(|p| std::fs::read(p).ok());

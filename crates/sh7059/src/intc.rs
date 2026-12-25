@@ -104,6 +104,50 @@ pub const HCAN: [[Source; 4]; 2] = {
     t
 };
 
+/// External IRQ0–IRQ7 definitions (SH7058 table 7.3, p. 106).
+/// Pin-triggered request generation is not yet implemented.
+pub const IRQ: [Source; 8] = {
+    let mut sources = [Source {
+        vector: 0,
+        ipr: 0,
+        shift: 0,
+    }; 8];
+    let mut k = 0;
+    while k < 8 {
+        sources[k] = Source {
+            vector: 64 + k as u32,
+            ipr: k / 4,
+            shift: 12 - 4 * (k as u32 % 4),
+        };
+        k += 1;
+    }
+    sources
+};
+
+/// SCI ERI/RXI/TXI/TEI vectors, per channel (table 7.3, pp. 113–114).
+/// The current synchronous serial model is polled; these are definitions only.
+pub const SCI: [[Source; 4]; 5] = {
+    let mut sources = [[Source {
+        vector: 0,
+        ipr: 0,
+        shift: 0,
+    }; 4]; 5];
+    let mut ch = 0;
+    while ch < 5 {
+        let mut k = 0;
+        while k < 4 {
+            sources[ch][k] = Source {
+                vector: 200 + 4 * ch as u32 + k as u32,
+                ipr: 10 + ch / 4,
+                shift: 12 - 4 * (ch as u32 % 4),
+            };
+            k += 1;
+        }
+        ch += 1;
+    }
+    sources
+};
+
 /// ITI, the watchdog timer's interval interrupt: vector 224, IPRL bits 7..4.
 pub const ITI: Source = Source {
     vector: 224,

@@ -155,6 +155,8 @@ pub struct Channel {
 /// Both HCAN-II channels.
 #[derive(Clone, Debug, Default)]
 pub struct Hcan {
+    /// Astra compatibility: accept the prohibited MBC=011 receive mode.
+    pub allow_prohibited_mailbox: bool,
     /// HCAN0 and HCAN1.
     pub ch: [Channel; 2],
 }
@@ -466,7 +468,7 @@ impl Hcan {
             let kind = if f.remote {
                 receives_remote(io, ch, n)
             } else {
-                receives_data(io, ch, n)
+                receives_data(io, ch, n) && (mbc(io, ch, n) != 3 || self.allow_prohibited_mailbox)
             };
             if !kind {
                 return false;

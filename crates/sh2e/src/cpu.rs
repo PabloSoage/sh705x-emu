@@ -158,11 +158,21 @@ impl Cpu {
     /// The manual leaves every other register undefined. Here they are zero, so that a run
     /// is reproducible; firmware that reads one before writing it is a finding to report.
     pub fn power_on_reset<B: Bus>(&mut self, bus: &mut B) {
+        self.reset_from_vectors(bus, Vector::PowerOnPc, Vector::PowerOnSp);
+    }
+
+    /// Manual reset: initializes the core using vectors 2 and 3 (hardware table 6.3).
+    /// The surrounding microcontroller controls peripheral retention separately.
+    pub fn manual_reset<B: Bus>(&mut self, bus: &mut B) {
+        self.reset_from_vectors(bus, Vector::ManualPc, Vector::ManualSp);
+    }
+
+    fn reset_from_vectors<B: Bus>(&mut self, bus: &mut B, pc: Vector, sp: Vector) {
         let address_errors = self.address_errors;
         *self = Self::new();
         self.address_errors = address_errors;
-        self.pc = bus.read32(Vector::PowerOnPc.address());
-        self.r[15] = bus.read32(Vector::PowerOnSp.address());
+        self.pc = bus.read32(pc.address());
+        self.r[15] = bus.read32(sp.address());
         self.sr = SR_I_MASK;
         self.vbr = 0;
         self.fpscr = FPSCR_RESET;

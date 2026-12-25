@@ -97,6 +97,14 @@ pub enum Cmd {
 /// What the interface shows, as of the last publication.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    /// Selected microcontroller.
+    pub model: sh7059::Model,
+    /// Watchdog resets and most recent cause.
+    pub reset_count: u64,
+    /// Most recent internal reset.
+    pub last_reset: Option<sh7059::wdt::ResetCause>,
+    /// Unsupported hardware accesses observed so far.
+    pub unsupported_accesses: u64,
     /// The CPU.
     pub cpu: Cpu,
     /// Running or paused.
@@ -178,7 +186,7 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
     // Flat out to this cycle, then at this speed.
     let mut slow_at: Option<(u64, f64)> = None;
     let mut stop = None;
-    let mut mem_addr = sh7059::RAM_BASE;
+    let mut mem_addr = ecu.m.chip.spec().ram_base;
     let mut can = CanLog {
         kept: CAN_KEPT,
         ..CanLog::default()
@@ -208,6 +216,31 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
         };
         let mut next = first;
         while let Some(c) = next.take() {
+            if ecu.mode == session::SessionMode::BareChip
+                && matches!(
+                    &c,
+                    Cmd::Sensor(..)
+                        | Cmd::Rpm(..)
+                        | Cmd::Preset(..)
+                        | Cmd::Plants(..)
+                        | Cmd::TraceMaps(..)
+                        | Cmd::BreakOnMap(..)
+                        | Cmd::NameVariables(..)
+                        | Cmd::LabelMaps(..)
+                        | Cmd::BreakOnTest(..)
+                        | Cmd::ReadCodes
+                        | Cmd::ImportA2l(..)
+                        | Cmd::PhysicsFeed(..)
+                        | Cmd::Physics(..)
+                        | Cmd::ClearMaxima
+                        | Cmd::Drive(..)
+                        | Cmd::DescribeCodes(..)
+                        | Cmd::NextTooth
+                )
+            {
+                next = cmds.try_recv().ok();
+                continue;
+            }
             match c {
                 Cmd::Run => {
                     running = true;
@@ -260,7 +293,8 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
                             .reread(&ecu.m.chip, &written);
                     }
                 }
-                Cmd::Adc(c, v) => ecu.m.chip.adc.input[c] = v,
+                Cmd::Adc(c, v) if c < 32 && v <= 1023 => ecu.m.chip.adc.input[c] = v,
+                Cmd::Adc(..) => {}
                 Cmd::Sensor(k, v) => {
                     let _ = ecu.set_sensor(k, v);
                 }
@@ -362,6 +396,10 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
             let m = &ecu.m;
             let interrupts = rates.rows(m);
             let snap = Snapshot {
+                model: m.chip.model(),
+                reset_count: m.reset_count,
+                last_reset: m.last_reset,
+                unsupported_accesses: m.chip.unsupported_accesses,
                 cpu: m.cpu.clone(),
                 running,
                 stop,
@@ -408,12 +446,16 @@ pub fn run(m: Machine, engine: Engine, cmds: Receiver<Cmd>, shared: Arc<Mutex<Sn
 /// A snapshot of a machine that has not run yet, with `engine` on its inputs.
 pub fn first_snapshot(m: &Machine, engine: &Engine) -> Snapshot {
     Snapshot {
+        model: m.chip.model(),
+        reset_count: m.reset_count,
+        last_reset: m.last_reset,
+        unsupported_accesses: m.chip.unsupported_accesses,
         cpu: m.cpu.clone(),
         running: false,
         stop: None,
         interrupts: Vec::new(),
         can: VecDeque::new(),
-        mem_addr: sh7059::RAM_BASE,
+        mem_addr: m.chip.spec().ram_base,
         mem: vec![0; MEM_WINDOW as usize],
         rt_factor: 0.0,
         native: m.native(),
