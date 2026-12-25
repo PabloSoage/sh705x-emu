@@ -74,6 +74,7 @@ pub struct App {
 impl App {
     /// An interface on the emulation thread behind `shared` and `cmds`.
     pub fn new(shared: Arc<Mutex<Snapshot>>, cmds: Sender<Cmd>, flash: Arc<Vec<u8>>) -> Self {
+        let model = shared.lock().expect("snapshot lock").model;
         Self {
             shared,
             cmds,
@@ -81,7 +82,7 @@ impl App {
             flash,
             breakpoints: Vec::new(),
             tab: Tab::Console,
-            mem_text: format!("{:08X}", sh7059::RAM_BASE),
+            mem_text: format!("{:08X}", model.spec().ram_base),
             bp_text: String::new(),
             elm_text: "0100".to_string(),
             follow: true,
@@ -287,8 +288,10 @@ impl App {
                 {
                     self.send(Cmd::NextTooth);
                 }
-                ui.toggle_value(&mut self.engine_view, "Engine view")
-                    .on_hover_text("The wheels, the cylinders and the history of what the firmware asks for and gets");
+                ui.add_enabled_ui(s.model == sh7059::Model::Sh7059, |ui| {
+                    ui.toggle_value(&mut self.engine_view, "Engine view")
+                        .on_hover_text("The wheels, the cylinders and the history of what the firmware asks for and gets");
+                });
                 if ui
                     .toggle_value(&mut self.scope_view, "Scope")
                     .on_hover_text("The pins as waveforms: crank, cam, MAF, PWM and one-shot outputs")
@@ -305,13 +308,15 @@ impl App {
                 }
                 ui.toggle_value(&mut self.plugins_view, "Plugins")
                     .on_hover_text("Plugins: WebAssembly modules beside the ECU, on its bus and in its memory");
-                if ui
-                    .toggle_value(&mut self.maps_view, "Maps")
-                    .on_hover_text("The calibration maps the firmware reads, as it reads them")
-                    .changed()
-                {
-                    self.send(Cmd::TraceMaps(self.maps_view));
-                }
+                ui.add_enabled_ui(s.model == sh7059::Model::Sh7059, |ui| {
+                    if ui
+                        .toggle_value(&mut self.maps_view, "Maps")
+                        .on_hover_text("The calibration maps the firmware reads, as it reads them")
+                        .changed()
+                    {
+                        self.send(Cmd::TraceMaps(self.maps_view));
+                    }
+                });
                 let mut rt = s.real_time;
                 if ui.checkbox(&mut rt, "Real time").changed() {
                     self.send(Cmd::RealTime(rt));
@@ -337,6 +342,13 @@ impl App {
                     ms / 1000.0,
                     s.rt_factor
                 ));
+                ui.label(s.model.name());
+                if s.model == sh7059::Model::Sh7058 {
+                    ui.label(format!(
+                        "WDT resets {} · {:?} · unsupported {}",
+                        s.reset_count, s.last_reset, s.unsupported_accesses
+                    ));
+                }
                 if let Some(on) = s.native {
                     let (text, why) = if !on {
                         (
@@ -360,7 +372,7 @@ impl App {
             });
         });
 
-        if self.engine_view && windows {
+        if self.engine_view && windows && s.model == sh7059::Model::Sh7059 {
             let mut open = true;
             let now_us = s.cpu.cycles as f64 / 80.0;
             let r = self.place(
@@ -451,7 +463,7 @@ impl App {
             }
         }
 
-        if self.maps_view && windows {
+        if self.maps_view && windows && s.model == sh7059::Model::Sh7059 {
             // Scan the whole flash once for every map and curve descriptor, the first time
             // the window opens; the browser lists all of them, read by the firmware or not.
             if self.catalog.is_none() {
@@ -591,135 +603,145 @@ impl App {
         });
 
         egui::Panel::right("sensors").show(root, |ui| {
-            ui.heading("Engine");
+            ui.heading(match s.model {
+                sh7059::Model::Sh7058 => "Chip inputs",
+                sh7059::Model::Sh7059 => "Engine",
+            });
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Ignition on").clicked() {
-                        self.send(Cmd::Preset(false));
-                    }
-                    if ui.button("Idle").clicked() {
-                        self.send(Cmd::Preset(true));
-                    }
-                });
-                let mut rpm = s.engine.rpm;
-                ui.horizontal(|ui| {
-                    ui.monospace(format!("{:<13}", "rpm"));
-                    if ui
-                        .add(egui::Slider::new(&mut rpm, 0.0..=5000.0).step_by(10.0))
-                        .changed()
-                    {
-                        self.send(Cmd::Rpm(rpm));
-                    }
-                });
-                if let Some(a) = s.crank_angle {
-                    let tooth = (a.rem_euclid(360.0) / 6.0) as u32;
-                    ui.monospace(format!(
-                        "crank {a:6.1}° of 720, tooth {}",
-                        if tooth < 56 { format!("{tooth:2} of 56") } else { "gap".into() }
-                    ));
-                }
-                if let Some(e) = s.next_edge {
-                    let pin = match e.pin {
-                        sh7059::pins::Pin::Ti0(0) => "crank (TI0A)".to_string(),
-                        sh7059::pins::Pin::Ti0(1) => "cam (TI0B)".to_string(),
-                        sh7059::pins::Pin::Ti0(2) => "MAF (TI0C)".to_string(),
-                        p => format!("{p:?}"),
-                    };
-                    ui.monospace(format!(
-                        "next: {pin} {} in {:.1} µs",
-                        if e.high { "rising" } else { "falling" },
-                        e.at.saturating_sub(s.cpu.cycles) as f64 / 80.0
-                    ));
-                }
-                ui.label("Plants around the ECU:");
-                ui.horizontal(|ui| {
-                    for (mode, name, tip) in [
-                        (PlantMode::Off, "Off", "The inputs are what the sensors are set to"),
-                        (
-                            PlantMode::Held,
-                            "Held",
-                            "SCV, EGR, fresh air and turbo close their loops; the speed is set here",
-                        ),
-                        (
-                            PlantMode::Turning,
-                            "On its torque",
-                            "And the engine turns on the firmware's torque against the idling car's load",
-                        ),
-                    ] {
-                        // Its torque is only known on the releases known.
-                        if ui
-                            .add_enabled_ui(s.known || mode != PlantMode::Turning, |ui| {
-                                ui.selectable_label(s.plant_mode == mode, name)
-                            })
-                            .inner
-                            .on_hover_text(tip)
-                            .on_disabled_hover_text("Where this firmware release keeps its torque is not known")
-                            .clicked()
-                            && s.plant_mode != mode
-                        {
-                            self.send(Cmd::Plants(mode));
-                        }
-                    }
-                });
-                if let Some(d) = &s.drive {
-                    let pedal = d.pedal.map_or(String::new(), |p| format!(", pedal {p:.0} %"));
-                    ui.label(if d.t < 0.0 {
-                        format!("Drive: starts in {:.1} s of ECU time", -d.t)
-                    } else {
-                        format!(
-                            "Drive: {:.1} of {:.1} s, {:.0} km/h{pedal}",
-                            d.t.min(d.seconds),
-                            d.seconds,
-                            d.kmh
-                        )
-                    });
-                }
-                if let Some(p) = &s.plant {
-                    let vgt = p.vgt_duty.unwrap_or(0.0) * 100.0;
-                    let known = |v: f64, text: String| if v.is_nan() { "-".into() } else { text };
-                    egui::Grid::new("plant").show(ui, |ui| {
-                        for row in [
-                            [
-                                ("torque", known(p.torque, format!("{:.1} N·m", p.torque))),
-                                ("fuel", known(p.quantity, format!("{:.2} mm3", p.quantity))),
-                            ],
-                            [
-                                ("boost", format!("{:.1} kPa", p.boost)),
-                                ("VGT", format!("{vgt:.1} %")),
-                            ],
-                            [
-                                ("EGR", format!("{:.1} %", p.egr)),
-                                ("air", format!("{:.2} g/s", p.maf)),
-                            ],
-                            [("SCV", format!("{:.0} mA", p.scv_ma)), ("", String::new())],
-                        ] {
-                            for (name, value) in row {
-                                ui.monospace(name);
-                                ui.monospace(value);
-                            }
-                            ui.end_row();
-                        }
-                    });
-                    physics_panel(ui, p, (s.physics_feed, s.physics_shaft), &mut |c| self.send(c));
-                }
-                ui.label("Sensors as the ECU reports them:");
-                for &(key, value) in &s.engine.sensors.values {
-                    let mut v = value;
-                    let (range, unit) = sensor_range(key);
+                if s.model == sh7059::Model::Sh7059 {
                     ui.horizontal(|ui| {
-                        ui.monospace(format!("{key:<13}")).on_hover_text(
-                            engine::sensors::input(key).map_or("mass air flow", |i| i.name),
-                        );
+                        if ui.button("Ignition on").clicked() {
+                            self.send(Cmd::Preset(false));
+                        }
+                        if ui.button("Idle").clicked() {
+                            self.send(Cmd::Preset(true));
+                        }
+                    });
+                    let mut rpm = s.engine.rpm;
+                    ui.horizontal(|ui| {
+                        ui.monospace(format!("{:<13}", "rpm"));
                         if ui
-                            .add(egui::Slider::new(&mut v, range).suffix(format!(" {unit}")))
+                            .add(egui::Slider::new(&mut rpm, 0.0..=5000.0).step_by(10.0))
                             .changed()
                         {
-                            self.send(Cmd::Sensor(key, v));
+                            self.send(Cmd::Rpm(rpm));
                         }
                     });
+                    if let Some(a) = s.crank_angle {
+                        let tooth = (a.rem_euclid(360.0) / 6.0) as u32;
+                        ui.monospace(format!(
+                            "crank {a:6.1}° of 720, tooth {}",
+                            if tooth < 56 { format!("{tooth:2} of 56") } else { "gap".into() }
+                        ));
+                    }
+                    if let Some(e) = s.next_edge {
+                        let pin = match e.pin {
+                            sh7059::pins::Pin::Ti0(0) => "crank (TI0A)".to_string(),
+                            sh7059::pins::Pin::Ti0(1) => "cam (TI0B)".to_string(),
+                            sh7059::pins::Pin::Ti0(2) => "MAF (TI0C)".to_string(),
+                            p => format!("{p:?}"),
+                        };
+                        ui.monospace(format!(
+                            "next: {pin} {} in {:.1} µs",
+                            if e.high { "rising" } else { "falling" },
+                            e.at.saturating_sub(s.cpu.cycles) as f64 / 80.0
+                        ));
+                    }
+                    ui.label("Plants around the ECU:");
+                    ui.horizontal(|ui| {
+                        for (mode, name, tip) in [
+                            (PlantMode::Off, "Off", "The inputs are what the sensors are set to"),
+                            (
+                                PlantMode::Held,
+                                "Held",
+                                "SCV, EGR, fresh air and turbo close their loops; the speed is set here",
+                            ),
+                            (
+                                PlantMode::Turning,
+                                "On its torque",
+                                "And the engine turns on the firmware's torque against the idling car's load",
+                            ),
+                        ] {
+                            // Its torque is only known on the releases known.
+                            if ui
+                                .add_enabled_ui(s.known || mode != PlantMode::Turning, |ui| {
+                                    ui.selectable_label(s.plant_mode == mode, name)
+                                })
+                                .inner
+                                .on_hover_text(tip)
+                                .on_disabled_hover_text("Where this firmware release keeps its torque is not known")
+                                .clicked()
+                                && s.plant_mode != mode
+                            {
+                                self.send(Cmd::Plants(mode));
+                            }
+                        }
+                    });
+                    if let Some(d) = &s.drive {
+                        let pedal = d.pedal.map_or(String::new(), |p| format!(", pedal {p:.0} %"));
+                        ui.label(if d.t < 0.0 {
+                            format!("Drive: starts in {:.1} s of ECU time", -d.t)
+                        } else {
+                            format!(
+                                "Drive: {:.1} of {:.1} s, {:.0} km/h{pedal}",
+                                d.t.min(d.seconds),
+                                d.seconds,
+                                d.kmh
+                            )
+                        });
+                    }
+                    if let Some(p) = &s.plant {
+                        let vgt = p.vgt_duty.unwrap_or(0.0) * 100.0;
+                        let known = |v: f64, text: String| if v.is_nan() { "-".into() } else { text };
+                        egui::Grid::new("plant").show(ui, |ui| {
+                            for row in [
+                                [
+                                    ("torque", known(p.torque, format!("{:.1} N·m", p.torque))),
+                                    ("fuel", known(p.quantity, format!("{:.2} mm3", p.quantity))),
+                                ],
+                                [
+                                    ("boost", format!("{:.1} kPa", p.boost)),
+                                    ("VGT", format!("{vgt:.1} %")),
+                                ],
+                                [
+                                    ("EGR", format!("{:.1} %", p.egr)),
+                                    ("air", format!("{:.2} g/s", p.maf)),
+                                ],
+                                [("SCV", format!("{:.0} mA", p.scv_ma)), ("", String::new())],
+                            ] {
+                                for (name, value) in row {
+                                    ui.monospace(name);
+                                    ui.monospace(value);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                        physics_panel(ui, p, (s.physics_feed, s.physics_shaft), &mut |c| self.send(c));
+                    }
+                    ui.label("Sensors as the ECU reports them:");
+                    for &(key, value) in &s.engine.sensors.values {
+                        let mut v = value;
+                        let (range, unit) = sensor_range(key);
+                        ui.horizontal(|ui| {
+                            ui.monospace(format!("{key:<13}")).on_hover_text(
+                                engine::sensors::input(key).map_or("mass air flow", |i| i.name),
+                            );
+                            if ui
+                                .add(egui::Slider::new(&mut v, range).suffix(format!(" {unit}")))
+                                .changed()
+                            {
+                                self.send(Cmd::Sensor(key, v));
+                            }
+                        });
+                    }
                 }
-                egui::CollapsingHeader::new("Raw A/D codes").show(ui, |ui| {
-                    ui.label("10-bit codes; AN14 is the ignition input (on above 229).");
+                let bare = s.model == sh7059::Model::Sh7058;
+                egui::CollapsingHeader::new("Raw A/D codes").default_open(bare).show(ui, |ui| {
+                    ui.label(if bare {
+                        "10-bit codes (0–1023); no sensor is assigned."
+                    } else {
+                        "10-bit codes; AN14 is the ignition input (on above 229)."
+                    });
                     #[allow(clippy::needless_range_loop)] // the index is also the channel number
                     for k in 0..32 {
                         let mut v = s.adc[k];
@@ -1206,6 +1228,53 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(20), "timed out");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn sh7058_gui_steps_debugs_and_ignores_astra_commands() {
+        let mut img = flash();
+        img.truncate(sh7059::sh7058::ROM_SIZE);
+        let m =
+            session::machine_with_model(sh7059::Model::Sh7058, &img, None, board::DEFAULT_LAYOUT)
+                .unwrap();
+        let engine = emu::Engine::bare();
+        let shared = Arc::new(Mutex::new(emu::first_snapshot(&m, &engine)));
+        let (tx, rx) = mpsc::channel();
+        let s2 = shared.clone();
+        let t = std::thread::spawn(move || emu::run(m, engine, rx, s2));
+        for c in [
+            Cmd::Preset(true),
+            Cmd::Sensor("coolant", 90.0),
+            Cmd::Rpm(2000.0),
+            Cmd::Plants(PlantMode::Turning),
+            Cmd::TraceMaps(true),
+            Cmd::ReadCodes,
+            Cmd::Step(30),
+        ] {
+            tx.send(c).unwrap();
+        }
+        let snap = wait_for(&shared, |s| s.cpu.instructions >= 30);
+        assert_eq!(snap.model, sh7059::Model::Sh7058);
+        assert_eq!(snap.mem_addr, sh7059::sh7058::RAM_BASE);
+        assert_eq!(snap.adc, [0; 32]);
+        assert!(snap.engine.sensors.values.is_empty());
+        assert!(snap.maps.is_none() && snap.plant.is_none());
+        tx.send(Cmd::Adc(7, 512)).unwrap();
+        wait_for(&shared, |s| s.adc[7] == 512);
+        tx.send(Cmd::Breakpoints(vec![0x1000])).unwrap();
+        tx.send(Cmd::RealTime(false)).unwrap();
+        tx.send(Cmd::Run).unwrap();
+        let snap = wait_for(&shared, |s| s.stop == Some(sh7059::Stop::Breakpoint));
+        assert_eq!(snap.cpu.pc, 0x1000);
+        let mut app = App::new(shared, tx.clone(), Arc::new(img));
+        assert_eq!(app.mem_text, "FFFF0000");
+        let ctx = egui::Context::default();
+        for tab in [Tab::Console, Tab::Can, Tab::Memory, Tab::Interrupts] {
+            app.tab = tab;
+            frame(&ctx, &mut app);
+        }
+        tx.send(Cmd::Quit).unwrap();
+        t.join().unwrap();
     }
 
     #[test]
