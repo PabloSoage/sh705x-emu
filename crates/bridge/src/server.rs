@@ -2,15 +2,15 @@
 //! running ECU.
 
 use crate::elm::Elm327;
-use crate::link::RealTimeEcu;
+use crate::link::{CanMachine, RealTimeEcu};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 
 /// Serves apps on `listener` until it fails. Each connection gets a fresh adapter;
 /// `log` is told about connections and every command.
-pub fn serve(
+pub fn serve<M: CanMachine>(
     listener: TcpListener,
-    ecu: &mut RealTimeEcu,
+    ecu: &mut RealTimeEcu<M>,
     log: &mut dyn FnMut(&str),
 ) -> std::io::Result<()> {
     for stream in listener.incoming() {
@@ -29,9 +29,9 @@ pub fn serve(
 }
 
 /// One app's session: commands end with CR (LF is ignored); answers end with the prompt.
-pub fn session(
+pub fn session<M: CanMachine>(
     stream: TcpStream,
-    ecu: &mut RealTimeEcu,
+    ecu: &mut RealTimeEcu<M>,
     log: &mut dyn FnMut(&str),
 ) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
