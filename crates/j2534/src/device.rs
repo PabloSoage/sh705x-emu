@@ -657,7 +657,6 @@ impl Device {
                 data: m.data[4..].to_vec(),
             })?;
         } else {
-            let fc_from = fc_from.ok_or(Error::NoFlowControl)?;
             self.send_isotp(id, m, padded, fc_from)?;
         }
         if loopback {
@@ -672,7 +671,13 @@ impl Device {
         Ok(())
     }
 
-    fn send_isotp(&self, id: u32, m: &Msg, padded: bool, fc_from: u32) -> Result<(), Error> {
+    fn send_isotp(
+        &self,
+        id: u32,
+        m: &Msg,
+        padded: bool,
+        fc_from: Option<u32>,
+    ) -> Result<(), Error> {
         let ext = m.tx_flags & ISO15765_ADDR_TYPE != 0;
         let (addr, payload) = if ext {
             (Some(*m.data.get(4).ok_or(Error::InvalidMsg)?), &m.data[5..])
@@ -696,6 +701,10 @@ impl Device {
         if payload.len() > 0xFFF {
             return Err(Error::InvalidMsg);
         }
+        // A single-frame request needs no incoming flow control, including a
+        // functional OBD request on 7DF. Only segmented TX needs a paired RX ID.
+        // Incoming responses still use the channel's receive/flow-control filters.
+        let fc_from = fc_from.ok_or(Error::NoFlowControl)?;
         self.shared.lock().flow.clear();
         let first = room - 1;
         let mut b = vec![0x10 | (payload.len() >> 8) as u8, payload.len() as u8];

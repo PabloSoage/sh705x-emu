@@ -41,10 +41,17 @@ impl Ecu {
 
 impl CanLink for Ecu {
     fn send(&mut self, f: Frame) {
-        if f.id != 0x7E0 {
+        if f.id != 0x7E0 && f.id != 0x7DF {
             return;
         }
         let d = &f.data[..f.dlc as usize];
+        if f.id == 0x7DF {
+            assert_eq!(
+                d[0] >> 4,
+                0,
+                "functional requests must be single-frame; FC must use 7E0"
+            );
+        }
         match d[0] >> 4 {
             0 => {
                 let n = (d[0] & 0x0F) as usize;
@@ -107,7 +114,7 @@ fn iso15765_both_ways_through_the_sm3_frame() {
     assert_eq!(dev.battery_mv().unwrap(), 12_600);
     let ch = dev.connect(ISO15765, 500_000).unwrap();
     assert_eq!(
-        dev.write(ch, &msg(&[0, 0, 7, 0xE0, 0x3E, 0x00])),
+        dev.write(ch, &msg(&[0, 0, 7, 0xE0, 0x2E, 0xF1, 0x90, 1, 2, 3, 4, 5])),
         Err(Error::NoFlowControl)
     );
     dev.start_filter(
@@ -183,4 +190,28 @@ fn a_can_channel_sees_the_bus_through_its_pass_filter() {
     assert_eq!(&got[0].data[..7], &[0, 0, 7, 0xE8, 0x02, 0x7E, 0x02]);
     dev.set_config(can, LOOPBACK, 1).unwrap();
     assert_eq!(dev.get_config(can, LOOPBACK), Ok(1));
+}
+
+#[test]
+fn functional_single_frame_uses_physical_flow_control_for_multiframe_reply() {
+    let dev = Device::open(&server(), None).unwrap();
+    let ch = dev.connect(ISO15765, 500_000).unwrap();
+    dev.start_filter(
+        ch,
+        Filter {
+            kind: FLOW_CONTROL_FILTER,
+            mask: vec![0xFF; 4],
+            pattern: vec![0, 0, 7, 0xE8],
+            flow: vec![0, 0, 7, 0xE0],
+            tx_flags: ISO15765_FRAME_PAD,
+        },
+    )
+    .unwrap();
+    dev.write(ch, &msg(&[0, 0, 7, 0xDF, 0x22, 0xF1, 0x90]))
+        .unwrap();
+    let (got, result) = dev.read(ch, 2, Duration::from_secs(2));
+    assert_eq!(result, Ok(()));
+    assert_ne!(got[0].rx_status & ISO15765_FIRST_FRAME, 0);
+    assert_eq!(&got[1].data[..7], &[0, 0, 7, 0xE8, 0x62, 0xF1, 0x90]);
+    assert_eq!(got[1].data.len(), 25);
 }
