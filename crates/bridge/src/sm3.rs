@@ -66,6 +66,26 @@ const OP_SESSION: u8 = 0x12;
 const OP_STATE_A: u8 = 0x51;
 const OP_STATE_B: u8 = 0x52;
 const OP_LAYERS: u8 = 0x53;
+/// The client drives a pin of the connector: pin and level, two little-endian words, as
+/// `PassThruSetProgrammingVoltage` takes them ([`CanLink::pin`]). This op is this
+/// project's own, between its J2534 library and this server; how the adapter's own
+/// library asks for it has not been captured.
+pub const OP_PIN: u8 = 0x7E;
+/// Set in an identifier on the wire when it is a 29-bit one below 0x800, which would
+/// otherwise read as an 11-bit one. This project's own convention too: the adapter's
+/// way of telling them apart has not been captured, and it leaves every other
+/// identifier as the adapter sends it.
+pub const EXTENDED: u32 = 0x8000_0000;
+
+/// An identifier as it goes on the wire.
+pub fn wire_id(id: u32, extended: bool) -> u32 {
+    if extended && id <= 0x7FF {
+        id | EXTENDED
+    } else {
+        id
+    }
+}
+
 /// Length of the network-config answer to 0x30 (IP, mask, MAC); its inner layout is
 /// not captured byte for byte, so this side returns the right size, zero-filled.
 const LEN_NET: usize = 261;
@@ -197,7 +217,7 @@ pub fn block(frames: &[Frame]) -> Vec<u8> {
     for (i, f) in frames.iter().take(n).enumerate() {
         let o = 36 + 16 * i;
         d[o..o + 4].copy_from_slice(&(f.dlc.min(8) as u32).to_le_bytes());
-        d[o + 4..o + 8].copy_from_slice(&f.id.to_le_bytes());
+        d[o + 4..o + 8].copy_from_slice(&wire_id(f.id, f.extended).to_le_bytes());
         d[o + 8..o + 16].copy_from_slice(&f.data);
     }
     message(OP_FRAMES, &d)
@@ -268,6 +288,12 @@ impl Sm3 {
                 });
                 self.written += 1;
                 message(0, &STATUS)
+            }
+            OP_PIN if data.len() >= 8 => {
+                let word =
+                    |o: usize| u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+                link.pin(word(0), word(4));
+                message(0, &[])
             }
             OP_BUS | OP_LAYERS => message(0, &STATUS),
             OP_CHANNEL => {

@@ -11,7 +11,7 @@
 //! payload; for ISO 15765 with extended addressing the address byte comes after the
 //! identifier.
 
-use bridge::sm3::{message, take};
+use bridge::sm3::{EXTENDED, OP_PIN, message, take, wire_id};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -88,6 +88,8 @@ pub enum Error {
     InvalidIoctlId = 0x0F,
     /// Nothing to read.
     BufferEmpty = 0x10,
+    /// That pin cannot be driven so.
+    PinInvalid = 0x13,
     /// No such filter.
     InvalidFilterId = 0x16,
     /// An ISO 15765 send with no flow-control filter for its identifier.
@@ -283,7 +285,8 @@ impl Channel {
     /// A frame from the bus: queues what this channel receives, and returns the frames
     /// to send back (flow control) and the flow-control frames for waiting senders.
     fn take(&mut self, f: &CanFrame, now: u32) -> (Vec<CanFrame>, Option<CanFrame>) {
-        let mut head = f.id.to_be_bytes().to_vec();
+        let id = f.id & !EXTENDED;
+        let mut head = id.to_be_bytes().to_vec();
         let ext_id = if f.id > 0x7FF { CAN_29BIT_ID } else { 0 };
         if self.protocol == CAN {
             head.extend(&f.data);
@@ -370,7 +373,7 @@ impl Channel {
                 }
                 fc.extend([0x30, self.block_size, self.st_min]);
                 let to = CanFrame {
-                    id: id_of(&filter.flow),
+                    id: wire_id(id_of(&filter.flow), filter.tx_flags & CAN_29BIT_ID != 0),
                     data: pad(fc, true),
                 };
                 (vec![to], None)
@@ -481,8 +484,19 @@ impl Device {
         Ok(u32::from(u16::from_le_bytes([d[0], d[1]])))
     }
 
+    /// Drives a pin of the connector: millivolts, shorted to ground or let go.
+    pub fn pin(&self, pin: u32, level: u32) -> Result<(), Error> {
+        self.shared.log(&format!("pin {pin} level {level:#x}"));
+        let mut d = pin.to_le_bytes().to_vec();
+        d.extend(level.to_le_bytes());
+        self.ask(OP_PIN, &d, 0).map(drop)
+    }
+
     /// Opens a channel.
-    pub fn connect(&self, protocol: u32, baud: u32) -> Result<u32, Error> {
+    pub fn connect(&self, protocol: u32, flags: u32, baud: u32) -> Result<u32, Error> {
+        self.shared.log(&format!(
+            "connect protocol {protocol:#x} flags {flags:#x} baud {baud}"
+        ));
         if protocol != CAN && protocol != ISO15765 {
             return Err(Error::InvalidProtocolId);
         }
@@ -505,7 +519,7 @@ impl Device {
             st_min: 0,
         });
         self.shared
-            .log(&format!("connect ch{id} protocol {protocol} baud {baud}"));
+            .log(&format!("ch{id}: protocol {protocol} baud {baud}"));
         Ok(id)
     }
 
@@ -653,7 +667,7 @@ impl Device {
                 return Err(Error::InvalidMsg);
             }
             self.shared.send_frame(&CanFrame {
-                id,
+                id: wire_id(id, m.tx_flags & CAN_29BIT_ID != 0),
                 data: m.data[4..].to_vec(),
             })?;
         } else {
@@ -673,6 +687,7 @@ impl Device {
     }
 
     fn send_isotp(&self, id: u32, m: &Msg, padded: bool, fc_from: u32) -> Result<(), Error> {
+        let id = wire_id(id, m.tx_flags & CAN_29BIT_ID != 0);
         let ext = m.tx_flags & ISO15765_ADDR_TYPE != 0;
         let (addr, payload) = if ext {
             (Some(*m.data.get(4).ok_or(Error::InvalidMsg)?), &m.data[5..])
@@ -728,7 +743,7 @@ impl Device {
         let mut st = self.shared.lock();
         loop {
             while let Some(f) = st.flow.pop_front() {
-                if f.id != from {
+                if f.id & !EXTENDED != from {
                     continue;
                 }
                 let at = usize::from(ext);
@@ -956,6 +971,7 @@ fn tick_loop(sh: Arc<Shared>) {
             } else {
                 m.data[4..].to_vec()
             };
+            let id = wire_id(id, m.tx_flags & CAN_29BIT_ID != 0);
             let _ = sh.send_frame(&CanFrame { id, data });
         }
         std::thread::sleep(Duration::from_millis(5));

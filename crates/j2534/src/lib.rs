@@ -18,6 +18,7 @@
 
 pub mod device;
 
+use bridge::link::{PIN_GROUND, PIN_OFF};
 use device::{Device, Error, Filter, Msg};
 use std::ffi::{c_char, c_void};
 use std::sync::{Arc, Mutex};
@@ -180,7 +181,7 @@ pub extern "system" fn PassThruClose(device_id: u32) -> i32 {
 pub unsafe extern "system" fn PassThruConnect(
     device_id: u32,
     protocol_id: u32,
-    _flags: u32,
+    flags: u32,
     baud: u32,
     channel_id: *mut u32,
 ) -> i32 {
@@ -190,7 +191,7 @@ pub unsafe extern "system" fn PassThruConnect(
     if device_id != DEVICE_ID {
         return status(Err(Error::InvalidDeviceId), "PassThruConnect");
     }
-    match with_device(|d| d.connect(protocol_id, baud)) {
+    match with_device(|d| d.connect(protocol_id, flags, baud)) {
         Ok(ch) => {
             // SAFETY: checked non-null.
             unsafe { *channel_id = ch };
@@ -363,14 +364,36 @@ pub extern "system" fn PassThruStopMsgFilter(channel_id: u32, filter_id: u32) ->
     )
 }
 
-/// Programming voltage: there is no pin to drive.
+/// Shorts a pin to ground, puts a voltage on it or lets it go. The pins and the range are
+/// those the adapter's own library takes; the ones it refuses are refused here.
 #[unsafe(no_mangle)]
 pub extern "system" fn PassThruSetProgrammingVoltage(
-    _device_id: u32,
-    _pin: u32,
-    _voltage: u32,
+    device_id: u32,
+    pin: u32,
+    voltage: u32,
 ) -> i32 {
-    status(Err(Error::NotSupported), "PassThruSetProgrammingVoltage")
+    const WHAT: &str = "PassThruSetProgrammingVoltage";
+    if device_id != DEVICE_ID {
+        return status(Err(Error::InvalidDeviceId), WHAT);
+    }
+    let grounds = [1, 9, 12, 15].contains(&pin);
+    let drives = grounds || [0, 6, 8, 11, 13, 14].contains(&pin);
+    let good = match voltage {
+        PIN_GROUND => grounds,
+        PIN_OFF | 5_000..=24_000 => drives,
+        _ => false,
+    };
+    status(
+        with_device(|d| {
+            if good {
+                d.pin(pin, voltage)
+            } else {
+                d.log(&format!("pin {pin} level {voltage:#x}: refused"));
+                Err(Error::PinInvalid)
+            }
+        }),
+        WHAT,
+    )
 }
 
 fn put(dst: *mut c_char, s: &str) {
@@ -426,6 +449,35 @@ const CLEAR_FUNCT_MSG_LOOKUP_TABLE: u32 = 0x0B;
 const ADD_TO_FUNCT_MSG_LOOKUP_TABLE: u32 = 0x0C;
 const DELETE_FROM_FUNCT_MSG_LOOKUP_TABLE: u32 = 0x0D;
 const READ_PROG_VOLTAGE: u32 = 0x0E;
+const ADAPTER_IOCTL_A: u32 = 0x09D8_45F3;
+const ADAPTER_IOCTL_B: u32 = 0x09D8_45F4;
+
+/// Writes the parameters of a configuration call to the log.
+///
+/// # Safety
+/// `list` must be null or point to an SCONFIG_LIST.
+unsafe fn log_config(ioctl_id: u32, list: *const SConfigList) {
+    if list.is_null() {
+        return;
+    }
+    // SAFETY: checked non-null; the caller vouches for the rest.
+    let list = unsafe { &*list };
+    if list.config_ptr.is_null() || list.num_of_params > 64 {
+        return;
+    }
+    for k in 0..list.num_of_params as usize {
+        // SAFETY: k < the list's count.
+        let c = unsafe { &*list.config_ptr.add(k) };
+        let line = format!(
+            "  {ioctl_id:#x} parameter {:#x} value {:#x}",
+            c.parameter, c.value
+        );
+        let _ = with_device(|d| {
+            d.log(&line);
+            Ok(())
+        });
+    }
+}
 
 /// # Safety
 /// `input` and `output` must be what J2534 specifies for `ioctl_id`.
@@ -443,6 +495,8 @@ pub unsafe extern "system" fn PassThruIoctl(
             } else {
                 // SAFETY: J2534 passes an SCONFIG_LIST for these.
                 let list = unsafe { &*(input as *const SConfigList) };
+                // SAFETY: the same list.
+                unsafe { log_config(ioctl_id, list) };
                 let mut r = Ok(());
                 for k in 0..list.num_of_params as usize {
                     if list.config_ptr.is_null() {
@@ -486,6 +540,15 @@ pub unsafe extern "system" fn PassThruIoctl(
         CLEAR_FUNCT_MSG_LOOKUP_TABLE
         | ADD_TO_FUNCT_MSG_LOOKUP_TABLE
         | DELETE_FROM_FUNCT_MSG_LOOKUP_TABLE => Err(Error::NotSupported),
+        ADAPTER_IOCTL_A | ADAPTER_IOCTL_B => {
+            // Two calls of the adapter's own library, whose code is protected: they are
+            // written to the log for whoever studies what a program asks, and refused.
+            // The input is taken as an SCONFIG_LIST, from the texts of their errors
+            // ("NumOfParams should be > 0", "Invalid special parameter id").
+            // SAFETY: `log_config` checks the pointers for null and the count.
+            unsafe { log_config(ioctl_id, input as *const SConfigList) };
+            Err(Error::InvalidIoctlId)
+        }
         _ => Err(Error::InvalidIoctlId),
     };
     let _ = with_device(|d| {

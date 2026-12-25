@@ -2400,6 +2400,7 @@ dependencies = [
  "board",
  "bridge",
  "engine",
+ "j2534",
  "session",
  "sh2e",
  "sh7059",

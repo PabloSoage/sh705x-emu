@@ -5,6 +5,7 @@
 //! Android app (`android`) both drive it; the command line has its own rig.
 
 pub mod a2l;
+pub mod checksums;
 pub mod debug;
 mod discover;
 pub mod drive;

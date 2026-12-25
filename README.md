@@ -238,6 +238,23 @@ claims are delivered too, so GDS2's Data Display gets its periodic data stream (
 0x5E8) and shows the emulated ECU's parameters live. `log=<file>` in
 `%ProgramData%\sh705x\j2534.ini` records every call and frame.
 
+### Flashing the emulated ECU
+
+`sh705x sm3` is a bench too. A tool can stop the ECU in the boot loader its own flash
+carries, load a program into the RAM and have it erase and program the flash (the SH7059's
+user program mode) and the four EEPROMs:
+
+```
+sh705x sm3 --flash original.bin --eeprom eeprom.bin --flash-out flashed.bin --eeprom-out written.bin
+```
+
+A second after the last write the result is kept in those new files, with the state of the
+software's checksums on screen (`sh705x info` shows them for any image). Existing files are
+never overwritten. When a tool asks for the boot loader and the application is already
+running, the bench switches the ECU off and on; pin 15 of the J2534 library
+(`PassThruSetProgrammingVoltage`) does it too. This is tested end to end with a flasher of
+this project's (`crates/sh705x/tests/flasher.rs`), not yet with PCMflash.
+
 To watch it run, start `sh705x-gui` (on Windows, the `.exe` from a release runs as it is,
 with no runtime to install). It opens on a load screen: choose the flash image and, if you
 have it, the EEPROM image with the system's file dialog, type their paths, or drop the

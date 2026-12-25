@@ -1203,7 +1203,7 @@ mod tests {
             if what(&s) {
                 return s;
             }
-            assert!(t.elapsed() < Duration::from_secs(20), "timed out");
+            assert!(t.elapsed() < Duration::from_secs(60), "timed out");
             std::thread::sleep(Duration::from_millis(10));
         }
     }

@@ -45,6 +45,7 @@ usage: sh705x info  --flash <flash.bin> [--eeprom <eeprom.bin>]
                     [--adc <channel:code>]... [--flat-out]
        sh705x sm3   --flash <flash.bin> [--eeprom <eeprom.bin>] [--bind <address>]
                     [--port <port>] [--adc <channel:code>]...
+                    [--flash-out <flashed.bin>] [--eeprom-out <written.bin>]
        sh705x bench --flash <flash.bin> [--eeprom <eeprom.bin>] [--rpm <rpm>]
                     [--seconds <s>] [--adc <channel:code>]...
        sh705x aot-compile --flash <flash.bin> --out <library> [--warmup <instructions>]
@@ -116,7 +117,10 @@ commands:
           of following the wall clock
   sm3     run the ECU in real time behind an emulated Scanmatik SM3, for opendash:
           set opendash's adapter address to this machine (port 777 by default;
-          binds 0.0.0.0 unless --bind says otherwise)
+          binds 0.0.0.0 unless --bind says otherwise); it is a bench too: a tool
+          that asks for the boot loader finds the ECU switched off and on, and can
+          erase and program its flash and its EEPROMs; --flash-out and --eeprom-out
+          keep what it writes, in new files, a second after the last write
   bench   boot the ECU as obd does, then run --seconds (5 by default) of ECU time as
           fast as it goes, and print the real-time factor: ECU time over wall time,
           1.00 being just real time
@@ -200,7 +204,7 @@ pub enum Command {
     /// Serve an ELM327 on TCP, in real time.
     Serve(EcuOptions, u16, bool),
     /// Serve an emulated SM3 on TCP, in real time: options, address, port.
-    Sm3(EcuOptions, String, u16),
+    Sm3(EcuOptions, String, u16, Kept),
     /// Measure the real-time factor over this many seconds of ECU time.
     Bench(EcuOptions, u32),
     /// Build the native library: the ECU to warm up with, instructions, output path.
@@ -607,6 +611,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         }
         "sm3" => {
             let (mut bind, mut port) = ("0.0.0.0".to_string(), 777u16);
+            let mut kept = Kept::default();
             let (o, args) = parse_ecu("sm3", rest, &mut |opt, value| match opt {
                 "--port" => {
                     let v = value.ok_or("--port needs a value")?;
@@ -617,12 +622,20 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     bind = value.ok_or("--bind needs a value")?.clone();
                     Ok(true)
                 }
+                "--flash-out" => {
+                    kept.flash = Some(PathBuf::from(value.ok_or("--flash-out needs a path")?));
+                    Ok(true)
+                }
+                "--eeprom-out" => {
+                    kept.eeprom = Some(PathBuf::from(value.ok_or("--eeprom-out needs a path")?));
+                    Ok(true)
+                }
                 _ => Ok(false),
             })?;
             if let Some(a) = args.first() {
                 return Err(format!("sm3 takes no argument '{a}'"));
             }
-            Ok(Command::Sm3(o, bind, port))
+            Ok(Command::Sm3(o, bind, port, kept))
         }
         "bench" => {
             let mut seconds = 5u32;
@@ -1078,7 +1091,7 @@ pub fn run(cmd: &Command) -> Result<String, String> {
         Command::Disasm { flash, from, count } => disasm(flash, *from, *count),
         Command::Obd(o, args) => obd(o, args),
         Command::Serve(o, port, flat_out) => serve(o, *port, *flat_out),
-        Command::Sm3(o, bind, port) => sm3(o, bind, *port),
+        Command::Sm3(o, bind, port, kept) => sm3(o, bind, *port, kept),
         Command::Bench(o, seconds) => bench(o, *seconds),
         Command::AotCompile(o, warmup, out, target) => aot_compile(o, *warmup, out, *target),
         Command::AotVerify(o, count, chunk) => aot_verify(o, *count, *chunk),
@@ -1346,9 +1359,20 @@ fn boot(o: &EcuOptions) -> Result<Machine, String> {
 /// Builds the ECU described by `o`, at reset, with its native library if it has one.
 fn power_on(o: &EcuOptions) -> Result<Machine, String> {
     let image = read(&o.flash)?;
-    let mut chip = Sh7059::new(&image).map_err(|e| format!("{}: {e}", o.flash.display()))?;
-    if let Some(path) = &o.eeprom {
-        let e = Eeprom::new(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))?;
+    let eeprom = o.eeprom.as_ref().map(read).transpose()?;
+    let mut m = power_on_with(o, &image, eeprom.as_deref())?;
+    if let Some(lib) = &o.aot {
+        aot::attach(&mut m, lib).map_err(|e| format!("--aot {}: {e}", lib.display()))?;
+    }
+    Ok(m)
+}
+
+/// The ECU as `o` describes it with these images, just powered on and without the
+/// native library, which belongs to one flash.
+fn power_on_with(o: &EcuOptions, image: &[u8], eeprom: Option<&[u8]>) -> Result<Machine, String> {
+    let mut chip = Sh7059::new(image).map_err(|e| format!("{}: {e}", o.flash.display()))?;
+    if let (Some(path), Some(bytes)) = (&o.eeprom, eeprom) {
+        let e = Eeprom::new(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         if e.len() != 4 * board::CHIP_BYTES {
             return Err(format!(
                 "{}: {} bytes; the board has four 93C86, 8192 bytes",
@@ -1410,11 +1434,7 @@ fn power_on(o: &EcuOptions) -> Result<Machine, String> {
         "car" => chip.set_can_source(Box::new(engine::bus::car())),
         _ => {}
     }
-    let mut m = Machine::new(chip, true);
-    if let Some(lib) = &o.aot {
-        aot::attach(&mut m, lib).map_err(|e| format!("--aot {}: {e}", lib.display()))?;
-    }
-    Ok(m)
+    Ok(Machine::new(chip, true))
 }
 
 /// `aot-compile`: runs the ECU as `o` describes for `warmup` instructions, then builds
@@ -1565,12 +1585,87 @@ fn report_speed(stats: std::sync::Arc<bridge::link::Stats>) {
     });
 }
 
-fn sm3(o: &EcuOptions, bind: &str, port: u16) -> Result<String, String> {
+/// Where `sm3` keeps what a tool writes into the ECU.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    /// The flash, once something was erased or programmed.
+    pub flash: Option<PathBuf>,
+    /// The EEPROMs, laid out as the dump given, once a word was programmed.
+    pub eeprom: Option<PathBuf>,
+}
+
+/// Writes a whole file or none: beside it first, then over its name.
+fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    std::fs::write(&part, bytes)?;
+    std::fs::rename(&part, path)
+}
+
+/// Words programmed in the four EEPROMs since power-on.
+fn eeprom_writes(m: &Machine) -> u64 {
+    board::eeprom_stats(&m.chip).iter().map(|s| s.1).sum()
+}
+
+/// The bench of `sm3`: how to switch the ECU on again and where its images go.
+fn flash_bench(o: &EcuOptions, kept: &Kept) -> Result<bridge::link::Bench, String> {
+    for p in [&kept.flash, &kept.eeprom].into_iter().flatten() {
+        if p.exists() {
+            return Err(format!(
+                "{} already exists; give a new name, nothing is overwritten",
+                p.display()
+            ));
+        }
+    }
+    let original = read(&o.flash)?;
+    let (opts, layout, kept) = (o.clone(), o.layout, kept.clone());
+    let mut last_flash = original.clone();
+    let mut last_eeprom = o.eeprom.as_ref().map(read).transpose()?;
+    Ok(bridge::link::Bench {
+        build: Box::new(move |old| {
+            let flash = old.chip.rom();
+            let eeprom = board::eeprom_image(&old.chip, layout);
+            let mut m = power_on_with(&opts, flash, eeprom.as_deref())?;
+            if let Some(lib) = opts.aot.as_ref().filter(|_| flash == original) {
+                aot::attach(&mut m, lib)?;
+            }
+            Ok(m)
+        }),
+        version: Box::new(|m| (m.chip.flash.changes() << 32) + eeprom_writes(m)),
+        save: Box::new(move |m| {
+            let keep = |what: &str, to: &Option<PathBuf>, bytes: &[u8]| match to {
+                None => eprintln!("{what} changed, not kept: no --{what}-out"),
+                Some(p) => match write_whole(p, bytes) {
+                    Ok(()) => eprintln!("{what} changed, kept in {}", p.display()),
+                    Err(e) => eprintln!("{}: {e}", p.display()),
+                },
+            };
+            if m.chip.rom() != last_flash {
+                last_flash = m.chip.rom().to_vec();
+                keep("flash", &kept.flash, &last_flash);
+                for c in session::checksums::checksums(&last_flash) {
+                    eprintln!("  checksum {c}");
+                }
+            }
+            let eeprom = board::eeprom_image(&m.chip, layout);
+            if eeprom != last_eeprom
+                && let Some(image) = &eeprom
+            {
+                keep("eeprom", &kept.eeprom, image);
+                last_eeprom = eeprom;
+            }
+        }),
+        log: Box::new(|s| eprintln!("{s}")),
+    })
+}
+
+fn sm3(o: &EcuOptions, bind: &str, port: u16, kept: &Kept) -> Result<String, String> {
+    let bench = flash_bench(o, kept)?;
     let m = boot(o)?;
     let listener =
         std::net::TcpListener::bind((bind, port)).map_err(|e| format!("{bind}:{port}: {e}"))?;
     eprintln!("emulated SM3 on {bind}:{port}; point opendash's adapter address here");
-    let mut ecu = bridge::link::RealTimeEcu::spawn(m, 0, true);
+    let mut ecu = bridge::link::RealTimeEcu::spawn_bench(m, 0, true, bench);
     report_speed(ecu.stats.clone());
     bridge::sm3::serve(listener, &mut ecu, &mut |s| eprintln!("{s}")).map_err(|e| e.to_string())?;
     Ok(String::new())
@@ -1630,6 +1725,10 @@ fn info(flash: &PathBuf, eeprom: Option<&PathBuf>) -> Result<String, String> {
     )
     .unwrap();
 
+    for c in session::checksums::checksums(&image) {
+        writeln!(o, "checksum {c}").unwrap();
+    }
+
     let mut problems = Vec::new();
     if !matches!(region(cpu.pc), Region::Rom(_)) || cpu.pc % 2 != 0 {
         problems.push(format!(
@@ -1665,5 +1764,63 @@ fn info(flash: &PathBuf, eeprom: Option<&PathBuf>) -> Result<String, String> {
         Ok(out)
     } else {
         Err(format!("{out}{}", problems.join("\n")))
+    }
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+
+    #[test]
+    fn the_bench_keeps_what_was_written_and_never_over_a_file() {
+        let dir = std::env::temp_dir().join(format!("sh705x-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n);
+        let mut flash = vec![0u8; sh7059::ROM_SIZE];
+        flash[..8].copy_from_slice(&[0, 0, 0x10, 0, 0xFF, 0xFF, 0xBF, 0xA0]);
+        std::fs::write(path("f.bin"), &flash).unwrap();
+        std::fs::write(path("e.bin"), vec![0x11u8; 8192]).unwrap();
+        let args: Vec<String> = ["sm3", "--flash", "f.bin", "--eeprom", "e.bin"]
+            .iter()
+            .chain(&["--flash-out", "f2.bin", "--eeprom-out", "e2.bin"])
+            .map(|a| match a.strip_suffix(".bin") {
+                Some(_) => path(a).display().to_string(),
+                None => a.to_string(),
+            })
+            .collect();
+        let Ok(Command::Sm3(o, _, _, kept)) = parse(&args) else {
+            panic!("sm3")
+        };
+        let mut bench = flash_bench(&o, &kept).unwrap();
+        let mut m = power_on(&o).unwrap();
+        let v = (bench.version)(&m);
+        // One word of the first EEPROM, through its three wires: EWEN, then WRITE.
+        let sci = board::ASTRA_EEPROMS[0].sci;
+        let bus = m.chip.sci.ch[sci].peer.as_any_mut().unwrap();
+        let bus = bus
+            .downcast_mut::<board::microwire::MicrowireBus>()
+            .unwrap();
+        for (bits, n) in [(0b1_0011 << 8, 13), (0b101 << 26 | 0xBEEF, 29)] {
+            bus.chips[0].select(true);
+            for k in (0..n).rev() {
+                bus.chips[0].clock(bits >> k & 1 != 0);
+            }
+            bus.chips[0].select(false);
+        }
+        assert_ne!((bench.version)(&m), v, "a write shows");
+        (bench.save)(&m);
+        assert!(!path("f2.bin").exists(), "the flash did not change");
+        let saved = std::fs::read(path("e2.bin")).unwrap();
+        assert_eq!(saved.iter().filter(|&&b| b != 0x11).count(), 2);
+        assert!(saved.windows(2).any(|w| w == [0xBE, 0xEF]));
+        // Off and on: the word is still there.
+        m.chip.poke_rom(0x2000, 0x42);
+        let on = (bench.build)(&m).unwrap();
+        assert_eq!(board::eeprom_image(&on.chip, o.layout), Some(saved));
+        (bench.save)(&on);
+        assert_eq!(std::fs::read(path("f2.bin")).unwrap()[0x2000], 0x42);
+        let again = flash_bench(&o, &kept).err().unwrap();
+        assert!(again.contains("already exists"), "{again}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -18,6 +18,7 @@ pub mod atu;
 pub mod cmt;
 pub mod debug;
 pub mod dmac;
+pub mod flash;
 pub mod hcan;
 pub mod intc;
 mod machine;
@@ -246,9 +247,9 @@ fn periph_at(addr: u32) -> Option<Periph> {
 /// Each peripheral model replaces its part of that area as it is written.
 pub struct Sh7059 {
     rom: Box<[u8]>,
-    /// The flash decoded, one entry per halfword, for instruction fetches. The flash
-    /// never changes while running (writes to it are ignored), so neither does this;
-    /// anything that ever changes `rom` must rebuild it.
+    /// The flash decoded, one entry per halfword, for instruction fetches. CPU writes to
+    /// the flash are ignored; whatever changes `rom` ([`Sh7059::poke_rom`], which the
+    /// flash controller uses too) decodes the word again.
     decoded: Box<[sh2e::Decoded]>,
     ram: Box<[u8]>,
     io: Box<[u8]>,
@@ -292,6 +293,8 @@ pub struct Sh7059 {
     pub dmac: dmac::Dmac,
     /// CAN controllers.
     pub hcan: hcan::Hcan,
+    /// Flash programming and erasing.
+    pub flash: flash::Flash,
     /// Set while the DMAC carries out units, so its own accesses do not re-enter it.
     dma_busy: bool,
     /// Port pins wired to SCI peers.
@@ -347,6 +350,7 @@ impl Sh7059 {
             atu: atu::Atu::default(),
             dmac: dmac::Dmac::default(),
             hcan: hcan::Hcan::default(),
+            flash: flash::Flash::default(),
             dma_busy: false,
             wires: Vec::new(),
             stimulus: None,
@@ -663,6 +667,9 @@ impl Sh7059 {
                     }
                 } else {
                     self.write_plain(addr, o, bytes);
+                    if (flash::BASE..flash::END).contains(&addr) {
+                        self.flash_written(addr, N);
+                    }
                     if (intc::IPR_BASE..intc::IPR_END).contains(&addr) {
                         self.update_interrupts();
                     }
@@ -682,6 +689,7 @@ impl Sh7059 {
         let h = (HUDI_SDIR - IO_BASE) as usize;
         self.io[h..h + 4].copy_from_slice(&[0xE0, 0x00, 0x0F, 0x01]);
         self.io[(SYSCR1 - IO_BASE) as usize] = 0x01;
+        self.flash_reset();
         self.io[(SYSCR2 + 1 - IO_BASE) as usize] = 0x01;
         self.cmt.ch[0].cor = 0xFFFF;
         self.cmt.ch[1].cor = 0xFFFF;

@@ -105,7 +105,7 @@ fn msg(data: &[u8]) -> Msg {
 fn iso15765_both_ways_through_the_sm3_frame() {
     let dev = Device::open(&server(), None).expect("the server greets");
     assert_eq!(dev.battery_mv().unwrap(), 12_600);
-    let ch = dev.connect(ISO15765, 500_000).unwrap();
+    let ch = dev.connect(ISO15765, 0, 500_000).unwrap();
     assert_eq!(
         dev.write(ch, &msg(&[0, 0, 7, 0xE0, 0x3E, 0x00])),
         Err(Error::NoFlowControl)
@@ -153,7 +153,7 @@ fn iso15765_both_ways_through_the_sm3_frame() {
 #[test]
 fn a_can_channel_sees_the_bus_through_its_pass_filter() {
     let dev = Device::open(&server(), None).unwrap();
-    let iso = dev.connect(ISO15765, 500_000).unwrap();
+    let iso = dev.connect(ISO15765, 0, 500_000).unwrap();
     dev.start_filter(
         iso,
         Filter {
@@ -165,7 +165,7 @@ fn a_can_channel_sees_the_bus_through_its_pass_filter() {
         },
     )
     .unwrap();
-    let can = dev.connect(CAN, 500_000).unwrap();
+    let can = dev.connect(CAN, 0, 500_000).unwrap();
     dev.start_filter(
         can,
         Filter {

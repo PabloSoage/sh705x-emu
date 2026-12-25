@@ -4,8 +4,8 @@
 //! is deterministic and goes as fast as the emulator. [`RealTimeEcu`] runs the machine in
 //! its own thread, paced to the wall clock, for tools on the other end of a socket.
 
-use sh7059::Machine;
 use sh7059::hcan::Frame;
+use sh7059::{Machine, ROM_SIZE};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TrySendError};
@@ -33,6 +33,87 @@ pub trait CanLink {
     fn recv(&mut self, timeout_us: u64) -> Option<Frame>;
     /// Bus time now, in microseconds from an arbitrary start.
     fn now_us(&self) -> u64;
+    /// The tool drives a pin of its connector: millivolts, [`PIN_GROUND`] or
+    /// [`PIN_OFF`], as `PassThruSetProgrammingVoltage` takes them. Nothing listens
+    /// unless the link says so.
+    fn pin(&mut self, _pin: u32, _level: u32) {}
+}
+
+/// Pin level: shorted to ground.
+pub const PIN_GROUND: u32 = 0xFFFF_FFFE;
+/// Pin level: let go.
+pub const PIN_OFF: u32 = 0xFFFF_FFFF;
+/// The pin that switches the ECU's supply: L line, OBD pin 15. One seller of the
+/// TunerWire TW1 bench cable says it switches the ECU "via the L-line", and Scanmatik's
+/// J2534 library can only short pins 1, 9, 12 and 15 to ground. That ground means on is
+/// a guess [SUP].
+pub const POWER_PIN: u32 = 15;
+
+/// The frame a flasher repeats while the ECU is switched on, to stop it in its boot
+/// loader before the application starts.
+pub const BOOT_REQUEST: [u8; 8] = [0xFF, 0x86, 0, 0, 0, 0, 0, 0];
+
+/// End of the first-stage boot loader in the flash: with the PC above it, and in the
+/// flash, the ECU is past the point where it listens for [`BOOT_REQUEST`].
+const LOADER_END: u32 = 0x2000;
+
+/// Builds an ECU just powered on from the one switched off.
+pub type Build = Box<dyn FnMut(&Machine) -> Result<Machine, String> + Send>;
+
+/// What the ECU needs to be switched off and on again, and to keep what a tool writes
+/// into it.
+pub struct Bench {
+    /// Builds the ECU just powered on, not yet run, with the flash and EEPROM of the one
+    /// given.
+    pub build: Build,
+    /// A number that changes when the flash or the EEPROM is written.
+    pub version: Box<dyn Fn(&Machine) -> u64 + Send>,
+    /// Keeps the flash and the EEPROM; called [`SETTLE`] after the last write, before
+    /// the power goes and at the end.
+    pub save: Box<dyn FnMut(&Machine) + Send>,
+    /// Says what happens.
+    pub log: Box<dyn FnMut(&str) + Send>,
+}
+
+/// Quiet time after a write before the images are saved.
+pub const SETTLE: Duration = Duration::from_secs(1);
+
+/// The bench inside the ECU's thread.
+struct Supply {
+    bench: Bench,
+    on: bool,
+    saved: u64,
+    seen: u64,
+    changed: Instant,
+}
+
+impl Supply {
+    fn keep(&mut self, m: &Machine, now: bool) {
+        let v = (self.bench.version)(m);
+        if v != self.seen {
+            self.seen = v;
+            self.changed = Instant::now();
+        }
+        if v != self.saved && (now || self.changed.elapsed() >= SETTLE) {
+            (self.bench.save)(m);
+            self.saved = v;
+        }
+    }
+
+    /// Off and on: the new machine starts from its reset vectors.
+    fn cycle(&mut self, m: &mut Machine, why: &str) {
+        self.keep(m, true);
+        match (self.bench.build)(m) {
+            Ok(new) => {
+                *m = new;
+                self.on = true;
+                self.saved = (self.bench.version)(m);
+                self.seen = self.saved;
+                (self.bench.log)(&format!("ECU power on: {why}"));
+            }
+            Err(e) => (self.bench.log)(&format!("ECU power: {e}")),
+        }
+    }
 }
 
 /// Runs the machine while waiting for frames: virtual time, deterministic.
@@ -116,6 +197,7 @@ pub struct Stats {
 /// goes), with the bus to it over channels.
 pub struct RealTimeEcu {
     to_ecu: Sender<Frame>,
+    pins: Sender<(u32, u32)>,
     from_ecu: Receiver<Frame>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<Machine>>,
@@ -131,26 +213,94 @@ const BACKLOG: usize = 4096;
 impl RealTimeEcu {
     /// Starts `machine` on HCAN channel `channel`. With `paced`, emulated time follows
     /// the wall clock; without, it runs flat out.
-    pub fn spawn(mut machine: Machine, channel: usize, paced: bool) -> Self {
+    pub fn spawn(machine: Machine, channel: usize, paced: bool) -> Self {
+        Self::start(machine, channel, paced, None)
+    }
+
+    /// The same on a bench: the ECU can be switched off and on, through [`POWER_PIN`] or
+    /// by itself when a tool asks for the boot loader and the application is already
+    /// running (the moment someone at a real bench would switch it), and what a tool
+    /// writes into it is kept.
+    pub fn spawn_bench(machine: Machine, channel: usize, paced: bool, bench: Bench) -> Self {
+        Self::start(machine, channel, paced, Some(bench))
+    }
+
+    fn start(mut machine: Machine, channel: usize, paced: bool, bench: Option<Bench>) -> Self {
         let (to_ecu, ecu_rx) = mpsc::channel::<Frame>();
+        let (pins, pin_rx) = mpsc::channel::<(u32, u32)>();
         let (ecu_tx, from_ecu) = mpsc::sync_channel::<Frame>(BACKLOG);
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::default());
         let (stop2, stats2) = (stop.clone(), stats.clone());
         let thread = std::thread::spawn(move || {
-            let start = Instant::now();
-            let c0 = machine.cpu.cycles;
+            // Both move when the ECU is switched on: its cycles start at 0 again.
+            let mut start = Instant::now();
+            let mut c0 = machine.cpu.cycles;
+            let mut supply = bench.map(|bench| {
+                let v = (bench.version)(&machine);
+                Supply {
+                    bench,
+                    on: true,
+                    saved: v,
+                    seen: v,
+                    changed: start,
+                }
+            });
             machine.chip.hcan.ch[channel].outbox.clear();
             // Frames from the tool on the wire: each reaches the ECU once its bits are
             // through, after the one before it.
             let mut inbound: VecDeque<(u64, Frame)> = VecDeque::new();
             while !stop2.load(Ordering::Relaxed) {
+                let mut powered = false;
+                if let Some(s) = &mut supply {
+                    while let Ok((pin, level)) = pin_rx.try_recv() {
+                        if pin != POWER_PIN {
+                            continue;
+                        }
+                        if level == PIN_GROUND {
+                            s.cycle(&mut machine, "pin 15 to ground");
+                            powered = true;
+                        } else if level == PIN_OFF && s.on {
+                            s.keep(&machine, true);
+                            s.on = false;
+                            (s.bench.log)("ECU power off: pin 15 let go");
+                        }
+                    }
+                    s.keep(&machine, false);
+                }
                 while let Ok(f) = ecu_rx.try_recv() {
+                    if let Some(s) = &mut supply
+                        && f.data == BOOT_REQUEST
+                        && !powered
+                        && (!s.on || (LOADER_END..ROM_SIZE as u32).contains(&machine.cpu.pc))
+                    {
+                        s.cycle(&mut machine, "a tool asks for the boot loader");
+                        powered = true;
+                    }
+                    if supply.as_ref().is_some_and(|s| !s.on) {
+                        continue;
+                    }
+                    if powered {
+                        start = Instant::now();
+                        c0 = 0;
+                        inbound.clear();
+                        powered = false;
+                    }
                     let from = inbound
                         .back()
                         .map_or(machine.cpu.cycles, |&(t, _)| t)
                         .max(machine.cpu.cycles);
                     inbound.push_back((from + wire_cycles(&f), f));
+                }
+                if powered {
+                    start = Instant::now();
+                    c0 = 0;
+                    inbound.clear();
+                }
+                if supply.as_ref().is_some_and(|s| !s.on) {
+                    inbound.clear();
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
                 }
                 while let Some(&(t, f)) = inbound.front() {
                     if t > machine.cpu.cycles {
@@ -190,10 +340,14 @@ impl RealTimeEcu {
                     .store(machine.cpu.cycles - c0, Ordering::Relaxed);
                 stats2.wall_us.store(wall, Ordering::Relaxed);
             }
+            if let Some(s) = &mut supply {
+                s.keep(&machine, true);
+            }
             machine
         });
         Self {
             to_ecu,
+            pins,
             from_ecu,
             stop,
             thread: Some(thread),
@@ -236,6 +390,10 @@ impl CanLink for RealTimeEcu {
 
     fn send(&mut self, frame: Frame) {
         let _ = self.to_ecu.send(frame);
+    }
+
+    fn pin(&mut self, pin: u32, level: u32) {
+        let _ = self.pins.send((pin, level));
     }
 
     fn recv(&mut self, timeout_us: u64) -> Option<Frame> {
