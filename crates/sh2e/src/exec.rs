@@ -112,6 +112,9 @@ impl Cpu {
             self.raise(bus, vector::CPU_ADDRESS_ERROR, pc);
             return;
         }
+        if self.architecture == crate::Architecture::Sh2a && self.step_sh2a(bus, pc, None) {
+            return;
+        }
         let (code, Decoded { op, info: i, .. }) = bus.fetch_decoded(pc);
         self.instructions += 1;
         self.cycles += (i & 0x1F) as u64;
@@ -144,6 +147,10 @@ impl Cpu {
     /// Executes the instruction in the delay slot at `slot`, then jumps to `target`.
     /// Returns whether the slot instruction blocks interrupts.
     fn delay_slot<B: Bus>(&mut self, bus: &mut B, slot: u32, target: u32) -> bool {
+        if self.architecture == crate::Architecture::Sh2a && self.step_sh2a(bus, slot, Some(target))
+        {
+            return self.irq_block;
+        }
         let (code, Decoded { op, info: i, .. }) = bus.fetch_decoded(slot);
         self.instructions += 1;
         self.cycles += (i & 0x1F) as u64;

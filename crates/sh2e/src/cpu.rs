@@ -67,13 +67,29 @@ pub struct Unverified {
     pub inf_max_quirk: u64,
 }
 
-/// Architectural state of an SH-2E, plus counters.
+/// Explicit instruction-set selection. Legacy users retain SH-2E decoding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Architecture {
+    /// SH7058/SH7059 instruction set.
+    #[default]
+    Sh2e,
+    /// SH-2A integer extensions, including variable-length instructions.
+    Sh2a,
+}
+
+/// Architectural state of an SH core, plus counters.
 ///
 /// Floating-point registers hold raw IEEE-754 bit patterns, not `f32`: the FPU rounds
 /// toward zero and uses the opposite quiet/signaling NaN convention from the host, so the
 /// host FPU must not touch the values on the way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cpu {
+    /// Instruction-set variant, preserved across reset.
+    pub architecture: Architecture,
+    /// SH-2A table base for JSR/N.
+    pub tbr: u32,
+    /// SH-2A interrupt bank stack: R0..R14,GBR,MACH,MACL,PR,VTO.
+    pub banks: Vec<[u32; 20]>,
     /// General registers R0..R15; R15 is the stack pointer.
     pub r: [u32; 16],
     /// Status register.
@@ -129,6 +145,9 @@ impl Cpu {
     /// A core with every register at zero. Call [`Cpu::power_on_reset`] before running.
     pub fn new() -> Self {
         Self {
+            architecture: Architecture::Sh2e,
+            tbr: 0,
+            banks: Vec::new(),
             r: [0; 16],
             sr: 0,
             gbr: 0,
@@ -169,8 +188,10 @@ impl Cpu {
 
     fn reset_from_vectors<B: Bus>(&mut self, bus: &mut B, pc: Vector, sp: Vector) {
         let address_errors = self.address_errors;
+        let architecture = self.architecture;
         *self = Self::new();
         self.address_errors = address_errors;
+        self.architecture = architecture;
         self.pc = bus.read32(pc.address());
         self.r[15] = bus.read32(sp.address());
         self.sr = SR_I_MASK;

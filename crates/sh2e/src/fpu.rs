@@ -21,7 +21,7 @@
 use crate::cpu::vector;
 use crate::decode::{Op, m, n};
 use crate::exec::Flow;
-use crate::{Bus, Cpu};
+use crate::{Architecture, Bus, Cpu};
 
 /// The quiet NaN produced by invalid operations: bit 22 clear means quiet on the SH-2E.
 pub const QNAN: u32 = 0x7FBF_FFFF;
@@ -130,6 +130,25 @@ impl Out {
 }
 
 impl Cpu {
+    fn sh2a_nearest(&self) -> bool {
+        self.architecture == Architecture::Sh2a && self.fpscr & 1 == 0
+    }
+    fn round_single(&self, value: f64) -> u32 {
+        if self.sh2a_nearest() {
+            flush((value as f32).to_bits())
+        } else {
+            rz32(value)
+        }
+    }
+    fn load_fpscr(&mut self, value: u32) {
+        // SH-2A single-precision mode: RM is writable, unlike SH-2E.
+        // PR/SZ double-precision execution is not implemented by this core.
+        self.fpscr = if self.architecture == Architecture::Sh2a {
+            (value & 0x003b_ffff) | 0x0004_0000
+        } else {
+            (value & FPSCR_WRITABLE) | FPSCR_FIXED
+        };
+    }
     fn nan_out(&mut self, ops: &[u32]) -> Option<Out> {
         if ops.iter().any(|&x| is_nan(x)) {
             let snan = ops.iter().any(|&x| is_snan(x));
@@ -160,7 +179,11 @@ impl Cpu {
             _ => {}
         }
         let (s, err) = two_sum(val(a), val(b));
-        Out::ok(rz_exact(s, err))
+        Out::ok(if self.sh2a_nearest() {
+            self.round_single(s)
+        } else {
+            rz_exact(s, err)
+        })
     }
 
     /// FRn - FRm.
@@ -190,7 +213,7 @@ impl Cpu {
         if is_inf(a) || is_inf(b) {
             return Out::ok(sign | INF);
         }
-        Out::ok(rz32(val(a) * val(b)))
+        Out::ok(self.round_single(val(a) * val(b)))
     }
 
     /// FRn / FRm.
@@ -222,12 +245,30 @@ impl Cpu {
         // 2^-48 (relative) from every single: a - v*b, for a single v, is a non-zero
         // multiple of the smallest unit of a and v*b. Round-to-nearest in double moves it
         // by at most 2^-53, so it never lands on or crosses a single.
-        Out::ok(rz32(val(a) / val(b)))
+        Out::ok(self.round_single(val(a) / val(b)))
     }
 
     /// FR0 x FRm + FRn. Software manual 7.3.9 defines it as FMUL then FADD, each rounded
     /// toward zero, with the cause bits of both kept: not a fused multiply-add.
     fn fmac(&mut self, fr0: u32, frm: u32, frn: u32) -> Out {
+        // SH-2A manual REJ09B0051-0300 pp. 299-301: exact product,
+        // then add and a single rounding. Keep legacy SH-2E behavior below.
+        if self.architecture == Architecture::Sh2a
+            && [fr0, frm, frn].iter().all(|x| !is_nan(*x) && !is_inf(*x))
+        {
+            let (a, b, c) = (flush(fr0), flush(frm), flush(frn));
+            let value = if self.sh2a_nearest() {
+                flush(
+                    f32::from_bits(a)
+                        .mul_add(f32::from_bits(b), f32::from_bits(c))
+                        .to_bits(),
+                )
+            } else {
+                let (s, err) = two_sum(val(a) * val(b), val(c));
+                rz_exact(s, err)
+            };
+            return Out::ok(value);
+        }
         let p = self.fmul(frm, fr0);
         let s = self.fadd(frn, p.value);
         Out {
@@ -346,7 +387,7 @@ impl Cpu {
                 self.fpul = v;
             }
             Op::Float => {
-                self.fr[n] = rz32(self.fpul as i32 as f64);
+                self.fr[n] = self.round_single(self.fpul as i32 as f64);
             }
             _ => {}
         }
@@ -400,11 +441,11 @@ impl Cpu {
                 self.wr32(bus, a, self.fr[m]);
             }
             // FPU-related CPU instructions (table 2.19): register in bits 11..8.
-            Op::LdsFpscr => self.fpscr = (self.r[n] & FPSCR_WRITABLE) | FPSCR_FIXED,
+            Op::LdsFpscr => self.load_fpscr(self.r[n]),
             Op::LdsFpul => self.fpul = self.r[n],
             Op::LdsLFpscr => {
                 let v = self.pop(bus, n);
-                self.fpscr = (v & FPSCR_WRITABLE) | FPSCR_FIXED;
+                self.load_fpscr(v);
             }
             Op::LdsLFpul => self.fpul = self.pop(bus, n),
             Op::StsFpscr => self.r[n] = self.fpscr,
@@ -575,5 +616,28 @@ mod tests {
             (true, false),
             "denormal equals zero"
         );
+    }
+}
+
+#[cfg(test)]
+mod sh2a_tests {
+    use super::*;
+    #[test]
+    fn rounding_mode_and_fused_mac() {
+        let mut cpu = Cpu::new();
+        cpu.architecture = Architecture::Sh2a;
+        cpu.load_fpscr(0x40000);
+        assert_eq!(cpu.fpscr & 1, 0);
+        assert_eq!(
+            cpu.fdiv(1f32.to_bits(), 3f32.to_bits()).value,
+            (1f32 / 3f32).to_bits()
+        );
+        let x = 1f32.to_bits() + 1;
+        assert_eq!(
+            cpu.fmac(x, x, (-(1.0 + 2f32.powi(-22))).to_bits()).value,
+            2f32.powi(-46).to_bits()
+        );
+        cpu.load_fpscr(0x40001);
+        assert_eq!(cpu.fdiv(1f32.to_bits(), 3f32.to_bits()).value, 0x3eaaaaaa);
     }
 }
