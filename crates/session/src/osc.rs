@@ -108,7 +108,7 @@ impl Osc {
     pub fn take(&mut self, m: &mut Machine) {
         let now = m.cpu.cycles;
         if let Some(log) = m.chip.edge_log.as_mut() {
-            self.edges.extend(log.drain(..));
+            self.edges.append(log);
             while self.edges.len() > sh7059::EDGES_KEPT {
                 self.edges.pop_front();
             }
