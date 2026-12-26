@@ -844,6 +844,11 @@ usual image formats.
 This project is for understanding and testing ECUs. It is not a tool for disabling
 emission control systems.
 
+## Support
+
+This is made in spare time and given away. If it is useful to you, you can
+[buy me a coffee on Ko-fi](https://ko-fi.com/pablosoage). Nothing is locked behind it.
+
 ## License
 
 Copyright (C) 2026 Pablo Soage Rodas
