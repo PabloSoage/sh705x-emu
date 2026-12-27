@@ -6,6 +6,13 @@ peripherals and a simulated engine, so the ECU can be studied without the car.
 
 The first target is a Denso ECU with an SH7059 (Opel Astra J, A17DTJ engine).
 
+Experimental **SH7058 bare-chip support** is also available in the library, CLI and
+desktop GUI: a 1 MB ROM, the SH7058 memory map and chip identity, shared peripheral
+models, and a watchdog/interval timer with internal resets. Select `--chip sh7058`
+for `info`, `disasm`, `trace` or the desktop GUI. This is the chip alone:
+no ECU board is modelled, and no production firmware has been shown to boot. See the
+[SH7058 support and manual references](docs/reference/sh7058.md).
+
 ![sh705x-gui running the Astra's flash, idling on its own torque](docs/img/gui-console.png)
 
 *The Astra's own flash idling at 750 rpm on the simulated engine: the firmware asks for
@@ -153,7 +160,7 @@ second, which makes it a reference oracle rather than an emulator.
 | Path | Contents |
 |---|---|
 | `crates/sh2e` | SH-2E core: registers, reset, and the `Bus` trait it runs against |
-| `crates/sh7059` | The SH7059: address map, flash, RAM, register area, peripherals (INTC, CMT, WDT, DMAC, SCI, A/D, ATU-II, HCAN-II, SYSCR1/2), debugging aids, and `Machine`, which runs CPU and chip on one clock |
+| `crates/sh7059` | The SH7059 and SH7058 behind one chip model: address map, flash, RAM, register area, peripherals (INTC, CMT, WDT, DMAC, SCI, A/D, ATU-II, HCAN-II, SYSCR1/2), debugging aids, and `Machine`, which runs CPU and chip on one clock |
 | `crates/board` | The ECU board: the four 93C86 EEPROMs, the output status chips and fault lines, and how they are wired |
 | `crates/engine` | The simulated engine: crank and cam wheels, sensors with the firmware's A/D curves, the MAF, periodic frames of other CAN nodes, the plants, and the engine's physics (cylinder, turbocharger, coolant and oil) |
 | `crates/bridge` | The CAN bus as a diagnostic tool sees it, in virtual or real time; ISO-TP; an ELM327; a TCP server; an emulated Scanmatik SM3 |

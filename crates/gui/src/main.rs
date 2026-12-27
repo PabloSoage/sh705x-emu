@@ -43,6 +43,7 @@ fn main() -> Result<(), String> {
     while let Some(a) = it.next() {
         let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
         match a.as_str() {
+            "--chip" => load.model = v.parse()?,
             "--flash" => load.flash = v.clone(),
             "--eeprom" => load.eeprom = v.clone(),
             "--aot" => load.aot = v.clone(),
@@ -94,11 +95,20 @@ struct Running {
 impl Running {
     /// Powers an ECU on with `images`, ignition on, the engine still, paused.
     fn start(images: load::Images, load: load::Load) -> Result<Self, String> {
-        let mut m = session::machine(&images.flash, images.eeprom.as_deref(), images.layout)?;
+        let mut m = session::machine_with_model(
+            images.model,
+            &images.flash,
+            images.eeprom.as_deref(),
+            images.layout,
+        )?;
         if let Some(lib) = &images.aot {
             aot::attach(&mut m, lib).map_err(|e| format!("{}: {e}", lib.display()))?;
         }
-        let engine = emu::Engine::ignition_on();
+        let engine = if images.model == sh7059::Model::Sh7058 {
+            emu::Engine::bare()
+        } else {
+            emu::Engine::ignition_on()
+        };
         engine.apply(&mut m);
         let shared = Arc::new(Mutex::new(emu::first_snapshot(&m, &engine)));
         let (cmds, rx) = mpsc::channel();

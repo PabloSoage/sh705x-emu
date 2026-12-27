@@ -23,6 +23,7 @@ fn flash(pc: u32, sp: u32) -> Vec<u8> {
 
 fn info(flash: &Path, eeprom: Option<&Path>) -> Result<String, String> {
     run(&Command::Info {
+        model: sh7059::Model::Sh7059,
         flash: flash.to_path_buf(),
         eeprom: eeprom.map(Path::to_path_buf),
     })
@@ -36,6 +37,7 @@ fn parses_the_info_command() {
     assert_eq!(
         parse(&args).unwrap(),
         Command::Info {
+            model: sh7059::Model::Sh7059,
             flash: "f.bin".into(),
             eeprom: Some("e.bin".into())
         }

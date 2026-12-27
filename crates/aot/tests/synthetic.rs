@@ -63,3 +63,15 @@ fn a_library_only_loads_with_its_own_flash() {
     let err = aot::load(&lib, &chip).err().expect("refused");
     assert!(err.contains("another flash"), "{err}");
 }
+
+#[test]
+fn an_sh7058_is_refused_before_anything_is_built_or_opened() {
+    let chip = sh7059::Chip::with_model(sh7059::Model::Sh7058, &vec![0; sh7059::sh7058::ROM_SIZE])
+        .unwrap();
+    let mut m = sh7059::Machine::new(chip, true);
+    let nowhere = std::path::Path::new("/no/such/library");
+    let err = aot::attach(&mut m, nowhere).unwrap_err();
+    assert!(err.contains("sh7058"), "{err}");
+    let err = aot::compile(&mut m, 1, nowhere).unwrap_err();
+    assert!(err.contains("sh7058"), "{err}");
+}

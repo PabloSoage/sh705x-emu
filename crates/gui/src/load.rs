@@ -12,6 +12,8 @@ const FLASH_ABOVE: u64 = 64 * 1024;
 
 /// The images, read and checked for size, ready to power on.
 pub struct Images {
+    /// Selected microcontroller.
+    pub model: sh7059::Model,
     /// The flash.
     pub flash: Vec<u8>,
     /// The four EEPROMs, if given.
@@ -25,6 +27,8 @@ pub struct Images {
 /// What the screen holds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Load {
+    /// Explicit chip selection; never guessed from image size.
+    pub model: sh7059::Model,
     /// Path of the flash image.
     pub flash: String,
     /// Path of the EEPROM image, empty for none.
@@ -40,6 +44,7 @@ pub struct Load {
 impl Default for Load {
     fn default() -> Self {
         Self {
+            model: sh7059::Model::Sh7059,
             flash: String::new(),
             eeprom: String::new(),
             layout: layout_text(board::DEFAULT_LAYOUT),
@@ -89,8 +94,13 @@ impl Load {
         }
         let flash = std::fs::read(flash_path).map_err(|e| format!("{flash_path}: {e}"))?;
         // The chip checks the size, but says it better here.
-        sh7059::Sh7059::new(&flash).map_err(|e| format!("{flash_path}: {e}"))?;
+        sh7059::Chip::with_model(self.model, &flash).map_err(|e| format!("{flash_path}: {e}"))?;
         let eeprom_path = self.eeprom.trim();
+        if self.model == sh7059::Model::Sh7058 && !eeprom_path.is_empty() {
+            return Err(
+                "SH7058 bare-chip mode has no Astra EEPROM board; clear the EEPROM image".into(),
+            );
+        }
         let eeprom = if eeprom_path.is_empty() {
             None
         } else {
@@ -114,6 +124,7 @@ impl Load {
             return Err(format!("{aot_path}: no such file"));
         };
         Ok(Images {
+            model: self.model,
             flash,
             eeprom,
             layout: parse_layout(&self.layout)?,
@@ -155,11 +166,36 @@ impl Load {
                  image and, if you have it, its EEPROM image, or drop them onto the window.",
             );
             ui.add_space(12.0);
+            egui::ComboBox::from_label("Chip / target")
+                .selected_text(if self.model == sh7059::Model::Sh7058 {
+                    "SH7058 · bare chip (experimental)"
+                } else {
+                    "SH7059 · Astra ECU"
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.model,
+                        sh7059::Model::Sh7059,
+                        "SH7059 · Astra ECU",
+                    );
+                    ui.selectable_value(
+                        &mut self.model,
+                        sh7059::Model::Sh7058,
+                        "SH7058 · bare chip (experimental)",
+                    );
+                });
+            if self.model == sh7059::Model::Sh7058 {
+                ui.label("CPU and peripheral debugging; no ECU board or engine is attached.");
+            }
             egui::Grid::new("images")
                 .num_columns(3)
                 .spacing([8.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label("Flash (1.5 MB)");
+                    ui.label(if self.model == sh7059::Model::Sh7058 {
+                        "Flash (1 MB)"
+                    } else {
+                        "Flash (1.5 MB)"
+                    });
                     ui.add_sized(
                         [520.0, 20.0],
                         egui::TextEdit::singleline(&mut self.flash).hint_text("flash.bin"),
@@ -193,12 +229,15 @@ impl Load {
                     ui.end_row();
 
                     ui.label("EEPROM layout");
-                    ui.add(egui::TextEdit::singleline(&mut self.layout).desired_width(80.0))
-                        .on_hover_text(
-                            "The dump's block for each of the four chips, in the board's \
+                    ui.add_enabled(
+                        self.model == sh7059::Model::Sh7059,
+                        egui::TextEdit::singleline(&mut self.layout).desired_width(80.0),
+                    )
+                    .on_hover_text(
+                        "The dump's block for each of the four chips, in the board's \
                              order, then 'le' if the dump has the low byte first. 0123 is \
                              a PCMflash dump as it is.",
-                        );
+                    );
                     if ui.button("Default").clicked() {
                         self.layout = layout_text(board::DEFAULT_LAYOUT);
                     }
@@ -291,6 +330,31 @@ fn open(mut d: rfd::FileDialog, current: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sh7058_load_screen_validates_the_selected_chip() {
+        let path = std::env::temp_dir().join("sh7058-gui-load.bin");
+        std::fs::write(&path, vec![0; sh7059::sh7058::ROM_SIZE]).unwrap();
+        let load = Load {
+            model: sh7059::Model::Sh7058,
+            flash: path.display().to_string(),
+            ..Load::default()
+        };
+        assert_eq!(load.read().unwrap().model, sh7059::Model::Sh7058);
+        let wrong = Load {
+            model: sh7059::Model::Sh7059,
+            ..load.clone()
+        };
+        assert!(wrong.read().is_err());
+        let eeprom = Load {
+            eeprom: "astra.eep".into(),
+            ..load.clone()
+        };
+        assert!(eeprom.read().err().unwrap().contains("no Astra EEPROM"));
+        let mut h = harness(load);
+        h.run_steps(2);
+        assert_eq!(h.state().model, sh7059::Model::Sh7058);
+    }
 
     #[test]
     fn the_layout_reads_as_on_the_command_line() {
