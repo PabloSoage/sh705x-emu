@@ -492,13 +492,14 @@ impl Session {
     }
 
     /// Asks the ECU which fault codes it has confirmed (mode 03) and pending (07), and
-    /// keeps them with the codes traced.
+    /// keeps them with the codes traced. Asked twice if need be; those a request is not
+    /// answered for stay as they were, since no answer is not "no codes".
     pub fn read_codes(&mut self) {
         if self.mode == SessionMode::BareChip {
             return;
         }
-        let confirmed = self.request(&[0x03]).unwrap_or_default();
-        let pending = self.request(&[0x07]).unwrap_or_default();
+        let mut ask = |mode| self.request(&[mode]).or_else(|| self.request(&[mode]));
+        let (confirmed, pending) = (ask(0x03), ask(0x07));
         if let Some(t) = &self.maps
             && let Some(d) = t
                 .lock()
@@ -506,8 +507,12 @@ impl Session {
                 .dtcs
                 .as_mut()
         {
-            d.confirmed = dtcs::codes_in(&confirmed);
-            d.pending = dtcs::codes_in(&pending);
+            if let Some(a) = confirmed {
+                d.confirmed = dtcs::codes_in(&a);
+            }
+            if let Some(a) = pending {
+                d.pending = dtcs::codes_in(&a);
+            }
         }
     }
 

@@ -69,8 +69,9 @@ pub struct Bench {
     /// A number that changes when the flash or the EEPROM is written.
     pub version: Box<dyn Fn(&Machine) -> u64 + Send>,
     /// Keeps the flash and the EEPROM; called [`SETTLE`] after the last write, before
-    /// the power goes and at the end.
-    pub save: Box<dyn FnMut(&Machine) + Send>,
+    /// the power goes and at the end. False when something could not be kept: it is
+    /// called again [`SETTLE`] later.
+    pub save: Box<dyn FnMut(&Machine) -> bool + Send>,
     /// Says what happens.
     pub log: Box<dyn FnMut(&str) + Send>,
 }
@@ -85,6 +86,8 @@ struct Supply {
     saved: u64,
     seen: u64,
     changed: Instant,
+    /// The last save failed: it is owed, also after a power cycle.
+    owed: bool,
 }
 
 impl Supply {
@@ -94,9 +97,10 @@ impl Supply {
             self.seen = v;
             self.changed = Instant::now();
         }
-        if v != self.saved && (now || self.changed.elapsed() >= SETTLE) {
-            (self.bench.save)(m);
+        if (v != self.saved || self.owed) && (now || self.changed.elapsed() >= SETTLE) {
+            self.owed = !(self.bench.save)(m);
             self.saved = v;
+            self.changed = Instant::now();
         }
     }
 
@@ -244,6 +248,7 @@ impl RealTimeEcu {
                     saved: v,
                     seen: v,
                     changed: start,
+                    owed: false,
                 }
             });
             machine.chip.hcan.ch[channel].outbox.clear();

@@ -1735,15 +1735,26 @@ fn flash_bench(o: &EcuOptions, kept: &Kept) -> Result<bridge::link::Bench, Strin
         version: Box::new(|m| (m.chip.flash.changes() << 32) + eeprom_writes(m)),
         save: Box::new(move |m| {
             let keep = |what: &str, to: &Option<PathBuf>, bytes: &[u8]| match to {
-                None => eprintln!("{what} changed, not kept: no --{what}-out"),
+                None => {
+                    eprintln!("{what} changed, not kept: no --{what}-out");
+                    true
+                }
                 Some(p) => match write_whole(p, bytes) {
-                    Ok(()) => eprintln!("{what} changed, kept in {}", p.display()),
-                    Err(e) => eprintln!("{}: {e}", p.display()),
+                    Ok(()) => {
+                        eprintln!("{what} changed, kept in {}", p.display());
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("{}: {e}; trying again", p.display());
+                        false
+                    }
                 },
             };
-            if m.chip.rom() != last_flash {
+            let mut all = true;
+            if m.chip.rom() != last_flash && !keep("flash", &kept.flash, m.chip.rom()) {
+                all = false;
+            } else if m.chip.rom() != last_flash {
                 last_flash = m.chip.rom().to_vec();
-                keep("flash", &kept.flash, &last_flash);
                 for c in session::checksums::checksums(&last_flash) {
                     eprintln!("  checksum {c}");
                 }
@@ -1752,9 +1763,13 @@ fn flash_bench(o: &EcuOptions, kept: &Kept) -> Result<bridge::link::Bench, Strin
             if eeprom != last_eeprom
                 && let Some(image) = &eeprom
             {
-                keep("eeprom", &kept.eeprom, image);
-                last_eeprom = eeprom;
+                if keep("eeprom", &kept.eeprom, image) {
+                    last_eeprom = eeprom;
+                } else {
+                    all = false;
+                }
             }
+            all
         }),
         log: Box::new(|s| eprintln!("{s}")),
     })
@@ -1915,7 +1930,11 @@ mod bench_tests {
             bus.chips[0].select(false);
         }
         assert_ne!((bench.version)(&m), v, "a write shows");
-        (bench.save)(&m);
+        // The disk refuses: said, and kept the next time.
+        std::fs::create_dir(path("e2.bin.part")).unwrap();
+        assert!(!(bench.save)(&m), "not kept");
+        std::fs::remove_dir(path("e2.bin.part")).unwrap();
+        assert!((bench.save)(&m));
         assert!(!path("f2.bin").exists(), "the flash did not change");
         let saved = std::fs::read(path("e2.bin")).unwrap();
         assert_eq!(saved.iter().filter(|&&b| b != 0x11).count(), 2);
@@ -1924,7 +1943,7 @@ mod bench_tests {
         m.chip.poke_rom(0x2000, 0x42);
         let on = (bench.build)(&m).unwrap();
         assert_eq!(board::eeprom_image(&on.chip, o.layout), Some(saved));
-        (bench.save)(&on);
+        assert!((bench.save)(&on));
         assert_eq!(std::fs::read(path("f2.bin")).unwrap()[0x2000], 0x42);
         let again = flash_bench(&o, &kept).err().unwrap();
         assert!(again.contains("already exists"), "{again}");

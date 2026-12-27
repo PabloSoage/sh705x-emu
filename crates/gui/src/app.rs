@@ -1218,6 +1218,7 @@ mod tests {
         f
     }
 
+    #[track_caller]
     fn wait_for(shared: &Arc<Mutex<Snapshot>>, what: impl Fn(&Snapshot) -> bool) -> Snapshot {
         let t = Instant::now();
         loop {
@@ -1225,7 +1226,7 @@ mod tests {
             if what(&s) {
                 return s;
             }
-            assert!(t.elapsed() < Duration::from_secs(240), "timed out");
+            assert!(t.elapsed() < Duration::from_secs(60), "timed out");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -1657,7 +1658,9 @@ mod tests {
     fn with_a_fault() -> Option<(App, std::thread::JoinHandle<()>)> {
         let (app, t) = tracing_maps()?;
         app.send(Cmd::Adc(11, 1023));
-        let start = app.shared.lock().unwrap().cpu.cycles;
+        // Counted from a snapshot that has it: the one there now may date from before the
+        // variables were named, seconds of ECU time ago.
+        let start = wait_for(&app.shared, |s| s.adc[11] == 1023).cpu.cycles;
         wait_for(&app.shared, |s| s.cpu.cycles > start + 300_000_000);
         app.send(Cmd::ReadCodes);
         wait_for(&app.shared, |s| {

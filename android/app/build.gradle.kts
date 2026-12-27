@@ -21,8 +21,8 @@ android {
         applicationId = "com.varuna.sh705x"
         minSdk = 26
         targetSdk = 36
-        versionCode = 15
-        versionName = "0.8.1"
+        versionCode = 16
+        versionName = "0.9.0"
         androidResources.localeFilters += setOf("en", "es")
     }
 
