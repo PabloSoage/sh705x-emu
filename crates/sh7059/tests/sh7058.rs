@@ -287,6 +287,25 @@ fn unsupported_register_accesses_are_bounded_and_have_instruction_context() {
 }
 
 #[test]
+fn the_sh7059s_flash_controller_does_not_answer() {
+    // What programs a page past this chip's flash on an SH7059.
+    let mut m = machine();
+    let ram = vec![0u8; sh7058::RAM_SIZE];
+    for (addr, value) in [(0xFFFF_E801, 1), (0xFFFF_E804, 0xA5), (0xFFFF_E800, 1)] {
+        m.chip.write8(addr, value);
+    }
+    assert!(m.chip.ram() == ram, "nothing is copied to RAM");
+    m.chip.write8(0xFFFF_E804, 0x5A);
+    m.chip.write32(0xFFFF_E810, sh7058::RAM_BASE);
+    m.chip.write32(0xFFFF_E814, 0x0010_0000);
+    m.chip.write32(0xFFFF_E818, 2);
+    m.chip.write32(0xFFFF_E818, 1);
+    assert_eq!(m.chip.flash.changes() + m.chip.flash.refused, 0);
+    assert!(m.chip.unsupported_accesses >= 8);
+    assert!(m.chip.rom() == image());
+}
+
+#[test]
 fn interval_interrupt_wakes_sleeping_cpu_and_returns() {
     let mut m = writes_program(&[
         (0xFFFF_ED16, 0x0050, 2),

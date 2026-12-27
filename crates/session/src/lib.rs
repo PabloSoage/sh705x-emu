@@ -897,9 +897,6 @@ mod tests {
         (codes, s.plugins.status().first().cloned())
     }
 
-    /// Alone on the bus the ECU misses the ABS (U0121); with the example plugin
-    /// (`plugins/abs-node`, built, in `SH705X_PLUGIN`) standing in for it, it does not,
-    /// and the plugin hears the ECU and reads its engine speed. Needs `SH705X_EEPROM` too.
     #[test]
     fn sh7058_bare_session_does_not_attach_astra_hardware() {
         let mut f = vec![0; sh7059::sh7058::ROM_SIZE];
@@ -938,6 +935,9 @@ mod tests {
         );
     }
 
+    /// Alone on the bus the ECU misses the ABS (U0121); with the example plugin
+    /// (`plugins/abs-node`, built, in `SH705X_PLUGIN`) standing in for it, it does not,
+    /// and the plugin hears the ECU and reads its engine speed. Needs `SH705X_EEPROM` too.
     #[test]
     fn a_plugin_stands_in_for_a_node_on_the_bus() {
         let read = |k: &str| std::env::var(k).ok().and_then(|p| std::fs::read(p).ok());

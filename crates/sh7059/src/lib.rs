@@ -766,7 +766,8 @@ impl Chip {
                     }
                 } else {
                     self.write_plain(addr, o, bytes);
-                    if (flash::BASE..flash::END).contains(&addr) {
+                    // The flash controller modelled is the SH7059's: its blocks and RAM.
+                    if self.model == Model::Sh7059 && (flash::BASE..flash::END).contains(&addr) {
                         self.flash_written(addr, N);
                     }
                     if (intc::IPR_BASE..intc::IPR_END).contains(&addr) {
