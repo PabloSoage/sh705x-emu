@@ -13,6 +13,12 @@ pub const SR_M: u32 = 0x0000_0200;
 /// The SR bits that exist on the SH-2: M, Q, I3..I0, S, T. The rest read as 0.
 pub const SR_MASK: u32 = 0x0000_03F3;
 
+/// CS bit of SR (SH-2A only): a CLIP instruction saturated.
+pub const SR_CS: u32 = 0x0000_2000;
+/// BO bit of SR (SH-2A only): the register banks overflowed, so the last interrupt saved
+/// the registers on the stack.
+pub const SR_BO: u32 = 0x0000_4000;
+
 /// FPSCR after a reset (manual table 2.1).
 pub const FPSCR_RESET: u32 = 0x0004_0001;
 
@@ -197,6 +203,15 @@ impl Cpu {
         self.sr = SR_I_MASK;
         self.vbr = 0;
         self.fpscr = FPSCR_RESET;
+    }
+
+    /// The SR bits RTE and LDC can write; the SH-2A adds CS and BO.
+    #[inline(always)]
+    pub(crate) fn sr_mask(&self) -> u32 {
+        match self.architecture {
+            Architecture::Sh2e => SR_MASK,
+            Architecture::Sh2a => SR_MASK | SR_CS | SR_BO,
+        }
     }
 
     /// The T bit as 0 or 1.

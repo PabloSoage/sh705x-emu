@@ -3,6 +3,7 @@
 //! Reference: Renesas REJ09B0051-0300, section 6.3. The legacy SH-2E
 //! decode table remains unchanged. Unsupported extensions still raise illegal
 //! instruction; this module does not claim complete SH2A-FPU/banked IRQ support.
+use crate::cpu::{SR_BO, SR_CS};
 use crate::{Bus, Cpu, vector};
 
 /// Length determined from the first halfword (SH-2A 32-bit instruction prefixes).
@@ -75,8 +76,10 @@ impl Cpu {
         }
         self.instructions += 1;
         self.cycles += if branch { 3 } else { 1 };
+        // Manual 3.7.3: neither do RESBANK, DIVU and DIVS run in a delay slot.
+        let no_slot = branch || len == 4 || c == 0x005b || matches!(c & 0xf0ff, 0x4084 | 0x4094);
         if let Some(target) = target
-            && (branch || len == 4)
+            && no_slot
         {
             self.raise(bus, vector::SLOT_ILLEGAL, target);
             return true;
@@ -141,7 +144,19 @@ impl Cpu {
                 }
             }
         } else if c == 0x005b {
-            if let Some(bank) = self.banks.pop() {
+            if self.sr & SR_BO != 0 {
+                let mut sp = self.r[15];
+                let mut pop = || {
+                    let v = self.rd32(bus, sp);
+                    sp = sp.wrapping_add(4);
+                    v
+                };
+                let regs: [u32; 19] = std::array::from_fn(|_| pop());
+                self.r[..15].copy_from_slice(&regs[..15]);
+                [self.pr, self.gbr, self.mach, self.macl] =
+                    [regs[15], regs[16], regs[17], regs[18]];
+                self.r[15] = sp;
+            } else if let Some(bank) = self.banks.pop() {
                 self.r[..15].copy_from_slice(&bank[..15]);
                 self.gbr = bank[15];
                 self.mach = bank[16];
@@ -258,7 +273,7 @@ impl Cpu {
                     let limit = if c & 0xff == 0x81 { 255 } else { 65535 };
                     if self.r[n] > limit {
                         self.r[n] = limit;
-                        self.sr |= 1 << 13;
+                        self.sr |= SR_CS;
                     }
                 }
                 0x4091 | 0x4095 => {
@@ -271,7 +286,7 @@ impl Cpu {
                     let clipped = value.clamp(lo, hi);
                     if value != clipped {
                         self.r[n] = clipped as u32;
-                        self.sr |= 1 << 13;
+                        self.sr |= SR_CS;
                     }
                 }
                 0x4080 => self.r[n] = self.r[n].wrapping_mul(self.r[0]),
@@ -435,6 +450,58 @@ mod tests {
         let (mut c, mut b) = sh2a(&[0xa002, 0x006b]); // BRA; RTS/N
         c.step(&mut b);
         assert_eq!(c.last_exception, Some(6));
+    }
+
+    #[test]
+    fn resbank_and_divisions_are_illegal_in_a_delay_slot() {
+        // Manual 3.7.3; the saved PC is the branch's target.
+        for code in [0x005b, 0x4184, 0x4194] {
+            let (mut c, mut b) = sh2a(&[0xa002, code]); // BRA +4
+            (c.r[0], c.r[1]) = (3, 9);
+            assert!(c.save_interrupt_bank(64));
+            c.step(&mut b);
+            assert_eq!(c.last_exception, Some(6), "{code:04x}");
+            assert_eq!(b.read32(STACK - 8), CODE + 8);
+            assert_eq!((c.r[1], c.banks.len()), (9, 1), "not executed");
+        }
+    }
+
+    #[test]
+    fn cs_and_bo_survive_an_exception_and_ldc() {
+        // RTE; NOP; LDC R1,SR; LDC.L @R2+,SR
+        let code = [0x002b, 0x0009, 0x410e, 0x4207];
+        for (architecture, kept) in [(Architecture::Sh2a, 0x63f3), (Architecture::Sh2e, 0x03f3)] {
+            let (mut c, mut b) = machine(&code);
+            c.architecture = architecture;
+            c.r[15] = STACK - 8;
+            b.write32(STACK - 8, CODE + 4);
+            b.write32(STACK - 4, u32::MAX);
+            c.step(&mut b);
+            assert_eq!((c.sr, c.pc), (kept, CODE + 4), "RTE");
+            (c.sr, c.r[1], c.r[2]) = (0, u32::MAX, STACK - 4);
+            c.step(&mut b);
+            assert_eq!(c.sr, kept, "LDC");
+            c.sr = 0;
+            c.step(&mut b);
+            assert_eq!(c.sr, kept, "LDC.L");
+        }
+    }
+
+    #[test]
+    fn resbank_takes_the_registers_from_the_stack_after_an_overflow() {
+        let (mut c, mut b) = sh2a(&[0x005b]);
+        assert!(c.save_interrupt_bank(64));
+        c.sr |= crate::cpu::SR_BO;
+        c.r[15] = STACK - 19 * 4;
+        for k in 0..19 {
+            b.write32(STACK - 19 * 4 + 4 * k, 100 + k);
+        }
+        c.step(&mut b);
+        assert!(c.r[..15].iter().copied().eq(100..115));
+        // Manual 6.3.30: then PR, GBR, MACH and MACL.
+        assert_eq!((c.pr, c.gbr, c.mach, c.macl), (115, 116, 117, 118));
+        assert_eq!((c.r[15], c.banks.len()), (STACK, 1), "the banks stay");
+        assert_ne!(c.sr & crate::cpu::SR_BO, 0, "only RTE and LDC change BO");
     }
 
     #[test]

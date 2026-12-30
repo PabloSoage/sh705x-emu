@@ -6,7 +6,7 @@
 //! "PC" in a PC-relative operand is the address of the instruction plus 4, or the branch
 //! target plus 2 in a delay slot (SH-2E software manual REJ09B0316-0200, MOVA).
 
-use crate::cpu::{SR_M, SR_MASK, SR_Q, SR_S, vector};
+use crate::cpu::{SR_M, SR_Q, SR_S, vector};
 use crate::decode::{DECODE, Op, disp4, imm8, m, n, sdisp12, simm8};
 use crate::{Bus, Cpu};
 
@@ -521,7 +521,7 @@ impl Cpu {
                 let t = self.rd32(bus, sp);
                 let sr = self.rd32(bus, sp.wrapping_add(4));
                 self.r[15] = sp.wrapping_add(8);
-                self.sr = sr & SR_MASK;
+                self.sr = sr & self.sr_mask();
                 return Flow::Delayed(t);
             }
 
@@ -534,13 +534,13 @@ impl Cpu {
             }
             Op::Nop => {}
             Op::Sleep => self.sleeping = true,
-            Op::LdcSr => self.sr = self.r[n] & SR_MASK,
+            Op::LdcSr => self.sr = self.r[n] & self.sr_mask(),
             Op::LdcGbr => self.gbr = self.r[n],
             Op::LdcVbr => self.vbr = self.r[n],
             Op::LdsMach => self.mach = self.r[n],
             Op::LdsMacl => self.macl = self.r[n],
             Op::LdsPr => self.pr = self.r[n],
-            Op::LdcLSr => self.sr = self.pop(bus, n) & SR_MASK,
+            Op::LdcLSr => self.sr = self.pop(bus, n) & self.sr_mask(),
             Op::LdcLGbr => self.gbr = self.pop(bus, n),
             Op::LdcLVbr => self.vbr = self.pop(bus, n),
             Op::LdsLMach => self.mach = self.pop(bus, n),
