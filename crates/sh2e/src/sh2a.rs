@@ -336,8 +336,8 @@ mod tests {
     fn multi_register_stack_roundtrip_includes_pr() {
         let (mut c, mut b) = machine(&[0x48f0, 0x48f4]);
         c.architecture = Architecture::Sh2a;
-        for k in 8..15 {
-            c.r[k] = k as u32 * 111;
+        for (k, r) in (8..).zip(&mut c.r[8..15]) {
+            *r = k * 111;
         }
         c.pr = 0xabcdef00;
         let saved = c.r;
