@@ -8,7 +8,7 @@
 
 use crate::cpu::{SR_M, SR_Q, SR_S, vector};
 use crate::decode::{DECODE, Op, disp4, imm8, m, n, sdisp12, simm8};
-use crate::{Bus, Cpu};
+use crate::{Architecture, Bus, Cpu};
 
 /// What happens to the PC after an instruction.
 pub(crate) enum Flow {
@@ -112,11 +112,11 @@ impl Cpu {
             self.raise(bus, vector::CPU_ADDRESS_ERROR, pc);
             return;
         }
-        if self.architecture == crate::Architecture::Sh2a && self.step_sh2a(bus, pc, None) {
+        if self.is_sh2a::<B>() && self.step_sh2a(bus, pc, None) {
             return;
         }
         let (code, Decoded { op, info: i, .. }) = bus.fetch_decoded(pc);
-        let mut block = self.count(op, i);
+        let mut block = self.count::<B>(op, i);
         let next = pc.wrapping_add(2);
         match self.exec(bus, op, code, pc, next) {
             Flow::Next => self.pc = next,
@@ -132,13 +132,24 @@ impl Cpu {
         self.irq_block = block;
     }
 
+    /// Whether to run as an SH-2A. Known at compile time to be false on a bus without
+    /// [`Bus::SH2A`].
+    #[inline(always)]
+    fn is_sh2a<B: Bus>(&self) -> bool {
+        debug_assert!(
+            B::SH2A || self.architecture == Architecture::Sh2e,
+            "an SH-2A on a bus that is only for an SH-2E"
+        );
+        B::SH2A && self.architecture == Architecture::Sh2a
+    }
+
     /// Counts an instruction and its base cycles; `info` is as in [`INFO`]. Returns whether
     /// it blocks interrupts: on the SH-2A none does, only a delayed branch until its slot is
     /// done (hardware manual R01UH0267EJ0300, 7.7).
     #[inline(always)]
-    fn count(&mut self, op: Op, info: u8) -> bool {
+    fn count<B: Bus>(&mut self, op: Op, info: u8) -> bool {
         self.instructions += 1;
-        if self.architecture == crate::Architecture::Sh2a {
+        if self.is_sh2a::<B>() {
             self.cycles += crate::sh2a::shared_cycles(op);
             false
         } else {
@@ -160,12 +171,11 @@ impl Cpu {
     /// Executes the instruction in the delay slot at `slot`, then jumps to `target`.
     /// Returns whether the slot instruction blocks interrupts.
     fn delay_slot<B: Bus>(&mut self, bus: &mut B, slot: u32, target: u32) -> bool {
-        if self.architecture == crate::Architecture::Sh2a && self.step_sh2a(bus, slot, Some(target))
-        {
+        if self.is_sh2a::<B>() && self.step_sh2a(bus, slot, Some(target)) {
             return false;
         }
         let (code, Decoded { op, info: i, .. }) = bus.fetch_decoded(slot);
-        let block = self.count(op, i);
+        let block = self.count::<B>(op, i);
         if i & SLOT_ILLEGAL != 0 {
             // Manual 6.5.3: the saved PC is the branch's jump address.
             self.raise(bus, vector::SLOT_ILLEGAL, target);

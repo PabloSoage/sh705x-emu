@@ -97,7 +97,8 @@ pub enum Architecture {
 /// host FPU must not touch the values on the way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cpu {
-    /// Instruction-set variant, preserved across reset.
+    /// Instruction-set variant, preserved across reset. An SH-2A needs a bus
+    /// that allows it ([`Bus::SH2A`]).
     pub architecture: Architecture,
     /// SH-2A table base for JSR/N.
     pub tbr: u32,
