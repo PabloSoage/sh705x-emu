@@ -42,9 +42,11 @@ pub const FPSCR_WRITABLE: u32 = CAUSE_V | CAUSE_Z | ENABLE_V | ENABLE_Z | FLAG_V
 pub const FPSCR_FIXED: u32 = 0x0004_0001;
 /// FPSCR.RM on the SH-2A: set rounds toward zero, clear to nearest.
 const RM_ZERO: u32 = 1;
-/// FPSCR bits a program can change on the SH-2A: RM too, unlike the SH-2E. PR and SZ are
-/// kept, but this core does not execute double precision.
-const SH2A_FPSCR_WRITABLE: u32 = 0x003B_FFFF;
+/// FPSCR bits a program can change on the SH-2A: QIS, SZ, PR, the cause, enable and flag
+/// fields, and RM. This core keeps QIS, SZ and PR but does nothing with them: it does not
+/// execute double precision or 64-bit FMOV. Nor does it detect overflow, underflow or
+/// inexact results.
+const SH2A_FPSCR_WRITABLE: u32 = 0x005B_FFFF;
 /// FPSCR bits fixed at 1 on this SH-2A model: DN, denormals are zero.
 const SH2A_FPSCR_FIXED: u32 = 0x0004_0000;
 

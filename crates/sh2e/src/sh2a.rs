@@ -354,14 +354,8 @@ impl Cpu {
                 self.r[0] = self.r[n];
                 next = self.pr;
             }
-            LdcTbr => {
-                self.tbr = self.r[n];
-                self.irq_block = true;
-            }
-            StcTbr => {
-                self.r[n] = self.tbr;
-                self.irq_block = true;
-            }
+            LdcTbr => self.tbr = self.r[n],
+            StcTbr => self.r[n] = self.tbr,
             Nott => self.set_t(self.t() == 0),
             // After an overflow the registers are on the stack (manual 6.3.30).
             Resbank if self.sr & SR_BO != 0 => {
@@ -830,5 +824,26 @@ mod tests {
         c.step(&mut b);
         assert_eq!(c.last_exception, Some(vector::FPU));
         assert_eq!(c.fr[1], (-1f32).to_bits());
+    }
+
+    #[test]
+    fn control_register_transfers_do_not_hold_off_interrupts() {
+        // LDS R1,PR; LDC R1,GBR; LDC R1,TBR
+        for code in [0x412a, 0x411e, 0x414a] {
+            let (mut c, mut b) = sh2a(&[code]);
+            c.step(&mut b);
+            assert!(c.accepts_interrupt(15), "{code:04x}");
+        }
+        let (mut c, mut b) = machine(&[0x412a]);
+        c.step(&mut b);
+        assert!(!c.accepts_interrupt(15), "the SH-2E does");
+    }
+
+    #[test]
+    fn fpscr_keeps_the_sh2as_writable_bits() {
+        let (mut c, mut b) = sh2a(&[0x416a]); // LDS R1,FPSCR
+        c.r[1] = u32::MAX;
+        c.step(&mut b);
+        assert_eq!(c.fpscr, 0x005f_ffff);
     }
 }

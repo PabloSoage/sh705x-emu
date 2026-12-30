@@ -116,9 +116,8 @@ impl Cpu {
             return;
         }
         let (code, Decoded { op, info: i, .. }) = bus.fetch_decoded(pc);
-        self.count(op, i);
+        let mut block = self.count(op, i);
         let next = pc.wrapping_add(2);
-        let mut block = i & BLOCKS != 0;
         match self.exec(bus, op, code, pc, next) {
             Flow::Next => self.pc = next,
             Flow::Jump(t) => self.pc = t,
@@ -133,15 +132,19 @@ impl Cpu {
         self.irq_block = block;
     }
 
-    /// Counts an instruction and its base cycles; `info` is as in [`INFO`].
+    /// Counts an instruction and its base cycles; `info` is as in [`INFO`]. Returns whether
+    /// it blocks interrupts: on the SH-2A none does, only a delayed branch until its slot is
+    /// done (hardware manual R01UH0267EJ0300, 7.7).
     #[inline(always)]
-    fn count(&mut self, op: Op, info: u8) {
+    fn count(&mut self, op: Op, info: u8) -> bool {
         self.instructions += 1;
-        self.cycles += if self.architecture == crate::Architecture::Sh2a {
-            crate::sh2a::shared_cycles(op)
+        if self.architecture == crate::Architecture::Sh2a {
+            self.cycles += crate::sh2a::shared_cycles(op);
+            false
         } else {
-            (info & 0x1F) as u64
-        };
+            self.cycles += (info & 0x1F) as u64;
+            info & BLOCKS != 0
+        }
     }
 
     /// Runs up to `count` instructions (delay slots included) or until asleep. Returns the
@@ -159,10 +162,10 @@ impl Cpu {
     fn delay_slot<B: Bus>(&mut self, bus: &mut B, slot: u32, target: u32) -> bool {
         if self.architecture == crate::Architecture::Sh2a && self.step_sh2a(bus, slot, Some(target))
         {
-            return self.irq_block;
+            return false;
         }
         let (code, Decoded { op, info: i, .. }) = bus.fetch_decoded(slot);
-        self.count(op, i);
+        let block = self.count(op, i);
         if i & SLOT_ILLEGAL != 0 {
             // Manual 6.5.3: the saved PC is the branch's jump address.
             self.raise(bus, vector::SLOT_ILLEGAL, target);
@@ -176,7 +179,7 @@ impl Cpu {
             Flow::Done => {}
             Flow::Jump(_) | Flow::Delayed(_) => unreachable!("branches are illegal in a slot"),
         }
-        i & BLOCKS != 0
+        block
     }
 
     /// Executes `op` at `addr`. `next` is where execution continues afterwards: `addr + 2`,
