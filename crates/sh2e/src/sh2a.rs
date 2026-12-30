@@ -1,323 +1,346 @@
 //! SH-2A integer extensions, for a [`Cpu`] whose architecture is `Sh2a`.
 //!
-//! Reference: Renesas REJ09B0051-0300, section 6.3. The legacy SH-2E
-//! decode table remains unchanged. Unsupported extensions still raise illegal
-//! instruction; this module does not claim complete SH2A-FPU/banked IRQ support.
-use crate::cpu::{SR_BO, SR_CS};
-use crate::{Bus, Cpu, vector};
+//! Reference: Renesas REJ09B0051-0300, section 6.3. The SH-2E decode table
+//! ([`crate::decode`]) remains unchanged: a code [`decode`] does not know goes on to it.
+//! Unsupported extensions still raise illegal instruction; this module does not claim
+//! complete SH2A-FPU support. Cycle counts are approximate: some instructions take more
+//! in the manual (RESBANK, MULR, the bit operations in memory, long MOVML and MOVMU).
+use crate::decode::{m, n};
+use crate::{Bus, Cpu, SR_BO, SR_CS, vector};
 
-/// Length determined from the first halfword (SH-2A 32-bit instruction prefixes).
-pub const fn instruction_len(code: u16) -> u32 {
-    if code & 0xf00e == 0 || code & 0xf00f == 0x3001 || code & 0xf08f == 0x3009 {
-        4
+/// Register banks for interrupts.
+pub const BANKS: usize = 15;
+/// General registers in a bank: R0 to R14.
+pub const BANKED_REGS: usize = 15;
+/// The register that is the stack pointer. MOVML and MOVMU transfer PR in its place.
+const SP: usize = 15;
+/// Cycles of a branch without a delay slot. JSR/N through TBR counts the same, though the
+/// manual gives it 5.
+const BRANCH_CYCLES: u64 = 3;
+/// Cycles of DIVU. DIVS counts the same, though the manual gives it 36.
+const DIVIDE_CYCLES: u64 = 34;
+
+/// The registers an interrupt saves in a bank, and RESBANK restores. R15 is not one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(missing_docs)] // the registers' own names
+pub struct Bank {
+    pub r: [u32; BANKED_REGS],
+    pub gbr: u32,
+    pub mach: u32,
+    pub macl: u32,
+    pub pr: u32,
+    /// Vector table address offset of the interrupt. RESBANK does not restore it.
+    pub vto: u32,
+}
+
+/// One instruction the SH-2A adds, without its operands (those stay in the code bits).
+#[allow(missing_docs)] // variant names follow the manual's mnemonics
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sh2aOp {
+    // Data transfer. MOVML takes R0..Rn, MOVMU Rn..R14; both put PR in R15's place.
+    Movi20,
+    Movi20s,
+    /// The moves with a 12-bit displacement; the second halfword says which.
+    MovDisp12,
+    MovBStoreInc,
+    MovWStoreInc,
+    MovLStoreInc,
+    MovBLoadDec,
+    MovWLoadDec,
+    MovLLoadDec,
+    MovmlStore,
+    MovmlLoad,
+    MovmuStore,
+    MovmuLoad,
+    Movrt,
+    // Arithmetic and shifts
+    ClipsB,
+    ClipsW,
+    ClipuB,
+    ClipuW,
+    Divs,
+    Divu,
+    Mulr,
+    Shad,
+    Shld,
+    // Bit manipulation
+    Bclr,
+    Bset,
+    Bst,
+    Bld,
+    /// The bit operations on a byte in memory; the second halfword says which.
+    BitMem,
+    // Branches without a delay slot
+    JsrN,
+    JsrNTbr,
+    RtsN,
+    RtvN,
+    // System control
+    LdcTbr,
+    StcTbr,
+    Nott,
+    Resbank,
+}
+
+impl Sh2aOp {
+    /// Two halfwords long instead of one.
+    const fn is_long(self) -> bool {
+        matches!(
+            self,
+            Self::Movi20 | Self::Movi20s | Self::MovDisp12 | Self::BitMem
+        )
+    }
+
+    /// Length of the instruction in bytes.
+    pub const fn byte_len(self) -> u32 {
+        if self.is_long() { 4 } else { 2 }
+    }
+
+    const fn is_branch(self) -> bool {
+        matches!(self, Self::JsrN | Self::JsrNTbr | Self::RtsN | Self::RtvN)
+    }
+
+    /// Not allowed in a delay slot (manual 3.7.3).
+    const fn illegal_in_slot(self) -> bool {
+        self.is_branch()
+            || self.is_long()
+            || matches!(self, Self::Resbank | Self::Divs | Self::Divu)
+    }
+}
+
+/// Decodes the first halfword; `None` for a code that is not an SH-2A extension.
+pub const fn decode(code: u16) -> Option<Sh2aOp> {
+    use Sh2aOp::*;
+    // From the most operand bits to none.
+    Some(match code & 0xFF00 {
+        0x8300 => JsrNTbr,
+        0x8600 | 0x8700 => match code & 0xFF08 {
+            0x8600 => Bclr,
+            0x8608 => Bset,
+            0x8700 => Bst,
+            _ => Bld,
+        },
+        _ => match code & 0xF00F {
+            0x0000 => Movi20,
+            0x0001 => Movi20s,
+            0x3001 => MovDisp12,
+            // Bit 7 is fixed; the bit number is in 6..4.
+            0x3009 if code & 0x0080 == 0 => BitMem,
+            0x400C => Shad,
+            0x400D => Shld,
+            _ => match code & 0xF0FF {
+                0x0039 => Movrt,
+                0x004A => StcTbr,
+                0x007B => RtvN,
+                0x404A => LdcTbr,
+                0x404B => JsrN,
+                0x4080 => Mulr,
+                0x4081 => ClipuB,
+                0x4084 => Divu,
+                0x4085 => ClipuW,
+                0x408B => MovBStoreInc,
+                0x4091 => ClipsB,
+                0x4094 => Divs,
+                0x4095 => ClipsW,
+                0x409B => MovWStoreInc,
+                0x40AB => MovLStoreInc,
+                0x40CB => MovBLoadDec,
+                0x40DB => MovWLoadDec,
+                0x40EB => MovLLoadDec,
+                0x40F0 => MovmuStore,
+                0x40F1 => MovmlStore,
+                0x40F4 => MovmuLoad,
+                0x40F5 => MovmlLoad,
+                _ => match code {
+                    0x005B => Resbank,
+                    0x0068 => Nott,
+                    0x006B => RtsN,
+                    _ => return None,
+                },
+            },
+        },
+    })
+}
+
+/// SHAD and SHLD: left by a positive count. A negative one shifts right by its two's
+/// complement in the low five bits, where 0 stands for 32: only the sign is left, or
+/// nothing.
+fn shift(value: u32, count: u32, arithmetic: bool) -> u32 {
+    if count as i32 >= 0 {
+        return value << (count & 31);
+    }
+    let right = 32 - (count & 31);
+    if arithmetic {
+        ((value as i32) >> right.min(31)) as u32
     } else {
-        2
+        value.checked_shr(right).unwrap_or(0)
     }
 }
 
 impl Cpu {
     /// Save the registers banked by an SH-2A interrupt. Returns false if full.
     pub fn save_interrupt_bank(&mut self, vector: u32) -> bool {
-        if self.banks.len() >= 15 {
+        if self.banks.len() >= BANKS {
             return false;
         }
-        let mut bank = [0; 20];
-        bank[..15].copy_from_slice(&self.r[..15]);
-        bank[15] = self.gbr;
-        bank[16] = self.mach;
-        bank[17] = self.macl;
-        bank[18] = self.pr;
-        bank[19] = vector * 4;
-        self.banks.push(bank);
+        let mut r = [0; BANKED_REGS];
+        r.copy_from_slice(&self.r[..BANKED_REGS]);
+        self.banks.push(Bank {
+            r,
+            gbr: self.gbr,
+            mach: self.mach,
+            macl: self.macl,
+            pr: self.pr,
+            vto: vector * 4,
+        });
         true
     }
 
     /// Execute an extension, if recognized; `target` is present in a delay slot.
     pub(crate) fn step_sh2a<B: Bus>(&mut self, bus: &mut B, pc: u32, target: Option<u32>) -> bool {
-        let c = bus.fetch16(pc);
-        let n = ((c >> 8) & 15) as usize;
-        let m = ((c >> 4) & 15) as usize;
-        let len = instruction_len(c);
-        let mut next = target.unwrap_or(pc.wrapping_add(len));
-        let branch =
-            c == 0x006b || c & 0xf0ff == 0x007b || c & 0xf0ff == 0x404b || c & 0xff00 == 0x8300;
-        let recognized = len == 4
-            || branch
-            || c & 0xf00f == 0x400c
-            || c & 0xf00f == 0x400d
-            || matches!(
-                c & 0xf0ff,
-                0x40f0
-                    | 0x40f1
-                    | 0x40f4
-                    | 0x40f5
-                    | 0x4080
-                    | 0x4084
-                    | 0x4094
-                    | 0x0039
-                    | 0x404a
-                    | 0x004a
-                    | 0x408b
-                    | 0x409b
-                    | 0x40ab
-                    | 0x40cb
-                    | 0x40db
-                    | 0x40eb
-                    | 0x4081
-                    | 0x4085
-                    | 0x4091
-                    | 0x4095
-            )
-            || c == 0x005b
-            || c == 0x0068
-            || c & 0xfe00 == 0x8600;
-        if !recognized {
+        use Sh2aOp::*;
+        let code = bus.fetch16(pc);
+        let Some(op) = decode(code) else {
             return false;
-        }
+        };
         self.instructions += 1;
-        self.cycles += if branch { 3 } else { 1 };
-        // Manual 3.7.3: neither do RESBANK, DIVU and DIVS run in a delay slot.
-        let no_slot = branch || len == 4 || c == 0x005b || matches!(c & 0xf0ff, 0x4084 | 0x4094);
+        self.cycles += if op.is_branch() { BRANCH_CYCLES } else { 1 };
         if let Some(target) = target
-            && no_slot
+            && op.illegal_in_slot()
         {
             self.raise(bus, vector::SLOT_ILLEGAL, target);
             return true;
         }
-        if c & 0xf00e == 0 {
-            let imm = (((c as u32 >> 4) & 15) << 16) | u32::from(bus.fetch16(pc.wrapping_add(2)));
-            let signed = ((imm << 12) as i32 >> 12) as u32;
-            self.r[n] = if c & 1 == 0 { signed } else { signed << 8 };
-        } else if c & 0xf00f == 0x3001 {
-            let second = bus.fetch16(pc.wrapping_add(2));
-            let op = second >> 12;
-            let disp = u32::from(second & 0xfff);
-            let size = match op {
-                0 | 4 | 8 => 1,
-                1 | 5 | 9 => 2,
-                2 | 3 | 6 | 7 => 4,
-                _ => 0,
-            };
-            if size == 0 {
-                self.raise(bus, vector::GENERAL_ILLEGAL, pc);
-                return true;
+        let after = pc.wrapping_add(op.byte_len());
+        let mut next = target.unwrap_or(after);
+        // Register fields: Rn in bits 11..8, Rm in bits 7..4.
+        let (n, m) = (n(code), m(code));
+        match op {
+            Movi20 | Movi20s => {
+                // Bits 19..16 are in the first halfword, the rest in the second.
+                let imm = ((m as u32) << 16) | u32::from(bus.fetch16(pc.wrapping_add(2)));
+                let signed = ((imm << 12) as i32 >> 12) as u32;
+                self.r[n] = if op == Movi20 { signed } else { signed << 8 };
             }
-            let load = op >= 4;
-            let base = if load { self.r[m] } else { self.r[n] };
-            let addr = base.wrapping_add(disp * size);
-            match op {
-                0 => self.wr8(bus, addr, self.r[m]),
-                1 => self.wr16(bus, addr, self.r[m]),
-                2 => self.wr32(bus, addr, self.r[m]),
-                3 => self.wr32(bus, addr, self.fr[m]),
-                4 => self.r[n] = self.rd8(bus, addr) as i8 as i32 as u32,
-                5 => self.r[n] = self.rd16(bus, addr) as i16 as i32 as u32,
-                6 => self.r[n] = self.rd32(bus, addr),
-                7 => self.fr[n] = self.rd32(bus, addr),
-                8 => self.r[n] = u32::from(self.rd8(bus, addr)),
-                9 => self.r[n] = u32::from(self.rd16(bus, addr)),
-                _ => unreachable!(),
-            }
-        } else if c & 0xf08f == 0x3009 {
-            let second = bus.fetch16(pc.wrapping_add(2));
-            let op = second >> 12;
-            let addr = self.r[n].wrapping_add(u32::from(second & 0xfff));
-            let bit = (c >> 4) & 7;
-            let mask = 1u32 << bit;
-            let value = u32::from(self.rd8(bus, addr));
-            let b = value & mask != 0;
-            let t = self.t() != 0;
-            match op {
-                0 => self.wr8(bus, addr, value & !mask),
-                1 => self.wr8(bus, addr, value | mask),
-                2 => self.wr8(bus, addr, (value & !mask) | (u32::from(t) << bit)),
-                3 => self.set_t(b),
-                4 => self.set_t(t && b),
-                5 => self.set_t(t || b),
-                6 => self.set_t(t ^ b),
-                11 => self.set_t(!b),
-                12 => self.set_t(t && !b),
-                13 => self.set_t(t || !b),
-                _ => {
+            MovDisp12 => {
+                let second = bus.fetch16(pc.wrapping_add(2));
+                if !self.mov_disp12(bus, n, m, second) {
                     self.raise(bus, vector::GENERAL_ILLEGAL, pc);
                     return true;
                 }
             }
-        } else if c == 0x005b {
-            if self.sr & SR_BO != 0 {
-                let mut sp = self.r[15];
-                let mut pop = || {
-                    let v = self.rd32(bus, sp);
-                    sp = sp.wrapping_add(4);
-                    v
-                };
-                let regs: [u32; 19] = std::array::from_fn(|_| pop());
-                self.r[..15].copy_from_slice(&regs[..15]);
-                [self.pr, self.gbr, self.mach, self.macl] =
-                    [regs[15], regs[16], regs[17], regs[18]];
-                self.r[15] = sp;
-            } else if let Some(bank) = self.banks.pop() {
-                self.r[..15].copy_from_slice(&bank[..15]);
-                self.gbr = bank[15];
-                self.mach = bank[16];
-                self.macl = bank[17];
-                self.pr = bank[18];
-            } else {
-                self.raise(bus, 16, pc);
-                return true;
+            BitMem => {
+                let second = bus.fetch16(pc.wrapping_add(2));
+                if !self.bit_mem(bus, n, m as u32, second) {
+                    self.raise(bus, vector::GENERAL_ILLEGAL, pc);
+                    return true;
+                }
             }
-        } else if c == 0x006b {
-            next = self.pr;
-        } else if c & 0xf0ff == 0x007b {
-            self.r[0] = self.r[n];
-            next = self.pr;
-        } else if c & 0xf0ff == 0x404b {
-            next = self.r[n];
-            self.pr = pc.wrapping_add(2);
-        } else if c & 0xff00 == 0x8300 {
-            next = self.rd32(bus, self.tbr.wrapping_add(u32::from(c & 255) * 4));
-            self.pr = pc.wrapping_add(2);
-        } else if c & 0xf00f == 0x400c || c & 0xf00f == 0x400d {
-            let count = self.r[m];
-            let value = self.r[n];
-            self.r[n] = if count as i32 >= 0 {
-                value << (count & 31)
-            } else if count & 31 == 0 {
-                if c & 15 == 12 {
-                    ((value as i32) >> 31) as u32
+            MovBStoreInc => {
+                self.wr8(bus, self.r[n], self.r[0]);
+                self.r[n] = self.r[n].wrapping_add(1);
+            }
+            MovWStoreInc => {
+                self.wr16(bus, self.r[n], self.r[0]);
+                self.r[n] = self.r[n].wrapping_add(2);
+            }
+            MovLStoreInc => {
+                self.wr32(bus, self.r[n], self.r[0]);
+                self.r[n] = self.r[n].wrapping_add(4);
+            }
+            // The register steps first: with R0 as the pointer, the value read stays.
+            MovBLoadDec => {
+                self.r[n] = self.r[n].wrapping_sub(1);
+                self.r[0] = self.rd8(bus, self.r[n]) as i8 as i32 as u32;
+            }
+            MovWLoadDec => {
+                self.r[n] = self.r[n].wrapping_sub(2);
+                self.r[0] = self.rd16(bus, self.r[n]) as i16 as i32 as u32;
+            }
+            MovLLoadDec => {
+                self.r[n] = self.r[n].wrapping_sub(4);
+                self.r[0] = self.rd32(bus, self.r[n]);
+            }
+            MovmlStore => self.push_registers(bus, 0, n),
+            MovmlLoad => self.pop_registers(bus, 0, n),
+            MovmuStore => self.push_registers(bus, n, SP),
+            MovmuLoad => self.pop_registers(bus, n, SP),
+            Movrt => self.r[n] = self.t() ^ 1,
+            ClipsB => self.clip_signed(n, i8::MIN.into(), i8::MAX.into()),
+            ClipsW => self.clip_signed(n, i16::MIN.into(), i16::MAX.into()),
+            ClipuB => self.clip_unsigned(n, u8::MAX.into()),
+            ClipuW => self.clip_unsigned(n, u16::MAX.into()),
+            Divs | Divu => {
+                let (a, b) = (self.r[n], self.r[0]);
+                if b == 0 {
+                    self.raise(bus, vector::DIVIDE_BY_ZERO, pc);
+                    return true;
+                }
+                self.r[n] = if op == Divu {
+                    a / b
+                } else if let Some(q) = (a as i32).checked_div(b as i32) {
+                    q as u32
                 } else {
-                    0
-                }
-            } else if c & 15 == 12 {
-                ((value as i32) >> ((count.wrapping_neg()) & 31)) as u32
-            } else {
-                value >> ((count.wrapping_neg()) & 31)
-            };
-        } else if c & 0xff00 == 0x8600 || c & 0xff00 == 0x8700 {
-            let reg = ((c >> 4) & 15) as usize;
-            let mask = 1 << (c & 7);
-            match c & 0xff08 {
-                0x8600 => self.r[reg] &= !mask,
-                0x8608 => self.r[reg] |= mask,
-                0x8700 => self.r[reg] = (self.r[reg] & !mask) | (self.t() << (c & 7)),
-                _ => self.set_t(self.r[reg] & mask != 0),
+                    // H'80000000 / -1 does not fit.
+                    self.raise(bus, vector::DIVIDE_OVERFLOW, pc);
+                    return true;
+                };
+                // One is counted above; a division that raises an exception stops there.
+                self.cycles += DIVIDE_CYCLES - 1;
             }
-        } else {
-            match c & 0xf0ff {
-                0x40f0 | 0x40f1 => {
-                    if c & 1 == 0 {
-                        self.r[15] = self.r[15].wrapping_sub(4);
-                        self.wr32(bus, self.r[15], self.pr);
-                        for k in (n..15).rev() {
-                            self.r[15] = self.r[15].wrapping_sub(4);
-                            self.wr32(bus, self.r[15], self.r[k]);
-                        }
-                    } else {
-                        for k in (0..=n).rev() {
-                            let value = if k == 15 { self.pr } else { self.r[k] };
-                            self.r[15] = self.r[15].wrapping_sub(4);
-                            self.wr32(bus, self.r[15], value);
-                        }
-                    }
+            Mulr => self.r[n] = self.r[n].wrapping_mul(self.r[0]),
+            Shad | Shld => self.r[n] = shift(self.r[n], self.r[m], op == Shad),
+            // On a register: Rn is in bits 7..4 here, the bit number in 2..0.
+            Bclr => self.r[m] &= !(1 << (code & 7)),
+            Bset => self.r[m] |= 1 << (code & 7),
+            Bst => {
+                let bit = code & 7;
+                self.r[m] = (self.r[m] & !(1 << bit)) | (self.t() << bit);
+            }
+            Bld => self.set_t(self.r[m] >> (code & 7) & 1 != 0),
+            JsrN => {
+                next = self.r[n];
+                self.pr = after;
+            }
+            JsrNTbr => {
+                // The low byte is the entry in the table at TBR.
+                next = self.rd32(bus, self.tbr.wrapping_add(u32::from(code & 0xFF) * 4));
+                self.pr = after;
+            }
+            RtsN => next = self.pr,
+            RtvN => {
+                self.r[0] = self.r[n];
+                next = self.pr;
+            }
+            LdcTbr => {
+                self.tbr = self.r[n];
+                self.irq_block = true;
+            }
+            StcTbr => {
+                self.r[n] = self.tbr;
+                self.irq_block = true;
+            }
+            Nott => self.set_t(self.t() == 0),
+            // After an overflow the registers are on the stack (manual 6.3.30).
+            Resbank if self.sr & SR_BO != 0 => {
+                for k in 0..BANKED_REGS {
+                    self.r[k] = self.pop(bus, SP);
                 }
-                0x40f4 | 0x40f5 => {
-                    if c & 1 == 0 {
-                        for k in n..15 {
-                            self.r[k] = self.rd32(bus, self.r[15]);
-                            self.r[15] = self.r[15].wrapping_add(4);
-                        }
-                        self.pr = self.rd32(bus, self.r[15]);
-                        self.r[15] = self.r[15].wrapping_add(4);
-                    } else {
-                        for k in 0..=n {
-                            let value = self.rd32(bus, self.r[15]);
-                            self.r[15] = self.r[15].wrapping_add(4);
-                            if k == 15 {
-                                self.pr = value;
-                            } else {
-                                self.r[k] = value;
-                            }
-                        }
-                    }
-                }
-                0x408b | 0x409b | 0x40ab => {
-                    let size = match c & 0xff {
-                        0x8b => 1,
-                        0x9b => 2,
-                        _ => 4,
-                    };
-                    let addr = self.r[n];
-                    let value = self.r[0];
-                    match size {
-                        1 => self.wr8(bus, addr, value),
-                        2 => self.wr16(bus, addr, value),
-                        _ => self.wr32(bus, addr, value),
-                    }
-                    self.r[n] = addr.wrapping_add(size);
-                }
-                0x40cb | 0x40db | 0x40eb => {
-                    let size = match c & 0xff {
-                        0xcb => 1,
-                        0xdb => 2,
-                        _ => 4,
-                    };
-                    let addr = self.r[n].wrapping_sub(size);
-                    self.r[n] = addr;
-                    self.r[0] = match size {
-                        1 => self.rd8(bus, addr) as i8 as i32 as u32,
-                        2 => self.rd16(bus, addr) as i16 as i32 as u32,
-                        _ => self.rd32(bus, addr),
-                    };
-                }
-                0x4081 | 0x4085 => {
-                    let limit = if c & 0xff == 0x81 { 255 } else { 65535 };
-                    if self.r[n] > limit {
-                        self.r[n] = limit;
-                        self.sr |= SR_CS;
-                    }
-                }
-                0x4091 | 0x4095 => {
-                    let (lo, hi) = if c & 0xff == 0x91 {
-                        (-128, 127)
-                    } else {
-                        (-32768, 32767)
-                    };
-                    let value = self.r[n] as i32;
-                    let clipped = value.clamp(lo, hi);
-                    if value != clipped {
-                        self.r[n] = clipped as u32;
-                        self.sr |= SR_CS;
-                    }
-                }
-                0x4080 => self.r[n] = self.r[n].wrapping_mul(self.r[0]),
-                0x4084 | 0x4094 => {
-                    let denominator = self.r[0];
-                    if denominator == 0 {
-                        self.raise(bus, 17, pc);
-                        return true;
-                    }
-                    if c & 0xff == 0x94 {
-                        if self.r[n] == 0x80000000 && denominator == u32::MAX {
-                            self.raise(bus, 18, pc);
-                            return true;
-                        }
-                        self.r[n] = ((self.r[n] as i32) / (denominator as i32)) as u32;
-                    } else {
-                        self.r[n] /= denominator;
-                    }
-                    self.cycles += 33;
-                }
-                0x0039 => self.r[n] = self.t() ^ 1,
-                0x404a => {
-                    self.tbr = self.r[n];
-                    self.irq_block = true;
-                }
-                0x004a => {
-                    self.r[n] = self.tbr;
-                    self.irq_block = true;
-                }
-                _ if c == 0x0068 => self.set_t(self.t() == 0),
-                _ => unreachable!(),
+                self.pr = self.pop(bus, SP);
+                self.gbr = self.pop(bus, SP);
+                self.mach = self.pop(bus, SP);
+                self.macl = self.pop(bus, SP);
+            }
+            Resbank => {
+                let Some(bank) = self.banks.pop() else {
+                    self.raise(bus, vector::BANK_UNDERFLOW, pc);
+                    return true;
+                };
+                self.r[..BANKED_REGS].copy_from_slice(&bank.r);
+                self.gbr = bank.gbr;
+                self.mach = bank.mach;
+                self.macl = bank.macl;
+                self.pr = bank.pr;
             }
         }
         self.pc = next;
@@ -327,17 +350,107 @@ impl Cpu {
         }
         true
     }
+
+    /// The moves whose second halfword holds the operation in bits 15..12 and a
+    /// displacement in 11..0, in units of the operand's size. False if there is no such
+    /// operation.
+    fn mov_disp12<B: Bus>(&mut self, bus: &mut B, n: usize, m: usize, second: u16) -> bool {
+        let disp = u32::from(second & 0x0FFF);
+        let (rn, rm) = (self.r[n], self.r[m]);
+        let at = |base: u32, size: u32| base.wrapping_add(disp * size);
+        match second >> 12 {
+            // MOV.B, MOV.W, MOV.L Rm and FMOV.S FRm to @(disp12,Rn)
+            0x0 => self.wr8(bus, at(rn, 1), rm),
+            0x1 => self.wr16(bus, at(rn, 2), rm),
+            0x2 => self.wr32(bus, at(rn, 4), rm),
+            0x3 => self.wr32(bus, at(rn, 4), self.fr[m]),
+            // MOV.B, MOV.W, MOV.L and FMOV.S from @(disp12,Rm), sign extended
+            0x4 => self.r[n] = self.rd8(bus, at(rm, 1)) as i8 as i32 as u32,
+            0x5 => self.r[n] = self.rd16(bus, at(rm, 2)) as i16 as i32 as u32,
+            0x6 => self.r[n] = self.rd32(bus, at(rm, 4)),
+            0x7 => self.fr[n] = self.rd32(bus, at(rm, 4)),
+            // MOVU.B, MOVU.W: zero extended
+            0x8 => self.r[n] = u32::from(self.rd8(bus, at(rm, 1))),
+            0x9 => self.r[n] = u32::from(self.rd16(bus, at(rm, 2))),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The operations on bit `bit` of the byte at @(disp12,Rn): the second halfword holds
+    /// the operation in bits 15..12 and the displacement in 11..0. False if there is no
+    /// such operation.
+    fn bit_mem<B: Bus>(&mut self, bus: &mut B, n: usize, bit: u32, second: u16) -> bool {
+        let addr = self.r[n].wrapping_add(u32::from(second & 0x0FFF));
+        let value = u32::from(self.rd8(bus, addr));
+        let mask = 1 << bit;
+        let (b, t) = (value & mask != 0, self.t() != 0);
+        match second >> 12 {
+            0x0 => self.wr8(bus, addr, value & !mask), // BCLR.B
+            0x1 => self.wr8(bus, addr, value | mask),  // BSET.B
+            0x2 => self.wr8(bus, addr, (value & !mask) | (u32::from(t) << bit)), // BST.B
+            0x3 => self.set_t(b),                      // BLD.B
+            0x4 => self.set_t(t && b),                 // BAND.B
+            0x5 => self.set_t(t || b),                 // BOR.B
+            0x6 => self.set_t(t ^ b),                  // BXOR.B
+            0xB => self.set_t(!b),                     // BLDNOT.B
+            0xC => self.set_t(t && !b),                // BANDNOT.B
+            0xD => self.set_t(t || !b),                // BORNOT.B
+            _ => return false,
+        }
+        true
+    }
+
+    /// Pushes registers `last` down to `first`, with PR in R15's place.
+    fn push_registers<B: Bus>(&mut self, bus: &mut B, first: usize, last: usize) {
+        for k in (first..=last).rev() {
+            let value = if k == SP { self.pr } else { self.r[k] };
+            self.r[SP] = self.r[SP].wrapping_sub(4);
+            self.wr32(bus, self.r[SP], value);
+        }
+    }
+
+    /// Pops registers `first` up to `last`, with PR in R15's place.
+    fn pop_registers<B: Bus>(&mut self, bus: &mut B, first: usize, last: usize) {
+        for k in first..=last {
+            let value = self.rd32(bus, self.r[SP]);
+            self.r[SP] = self.r[SP].wrapping_add(4);
+            if k == SP {
+                self.pr = value;
+            } else {
+                self.r[k] = value;
+            }
+        }
+    }
+
+    /// CLIPS: SR.CS records that the value did not fit; nothing here clears it.
+    fn clip_signed(&mut self, n: usize, min: i32, max: i32) {
+        let value = self.r[n] as i32;
+        if value != value.clamp(min, max) {
+            self.r[n] = value.clamp(min, max) as u32;
+            self.sr |= SR_CS;
+        }
+    }
+
+    /// CLIPU, with SR.CS as in CLIPS.
+    fn clip_unsigned(&mut self, n: usize, max: u32) {
+        if self.r[n] > max {
+            self.r[n] = max;
+            self.sr |= SR_CS;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{
-        Architecture, Bus,
+        Architecture, Bus, SR_BO, SR_CS,
         testing::{CODE, STACK, machine},
+        vector,
     };
     #[test]
     fn immediate_width_sign_and_legacy_rejection() {
-        let (mut c, mut b) = machine(&[0x0180, 0xf500, 0x0009]);
+        let (mut c, mut b) = machine(&[0x0180, 0xf500, 0x0009]); // MOVI20 #H'8F500,R1; NOP
         c.architecture = Architecture::Sh2a;
         c.step(&mut b);
         assert_eq!(c.r[1], 0xfff8f500);
@@ -345,11 +458,11 @@ mod tests {
         assert_eq!(c.instructions, 1);
         let (mut c, mut b) = machine(&[0x0180, 0xf500]);
         c.step(&mut b);
-        assert_eq!(c.last_exception, Some(4));
+        assert_eq!(c.last_exception, Some(vector::GENERAL_ILLEGAL));
     }
     #[test]
     fn multi_register_stack_roundtrip_includes_pr() {
-        let (mut c, mut b) = machine(&[0x48f0, 0x48f4]);
+        let (mut c, mut b) = machine(&[0x48f0, 0x48f4]); // MOVMU.L R8,@-R15; MOVMU.L @R15+,R8
         c.architecture = Architecture::Sh2a;
         for (k, r) in (8..).zip(&mut c.r[8..15]) {
             *r = k * 111;
@@ -367,6 +480,7 @@ mod tests {
     }
     #[test]
     fn no_delay_call_and_return_and_variable_slot_rejection() {
+        // JSR/N @R2; MOV #1,R0; MOV #2,R0; RTS/N
         let (mut c, mut b) = machine(&[0x424b, 0xe001, 0xe002, 0x006b]);
         c.architecture = Architecture::Sh2a;
         c.r[2] = CODE + 6;
@@ -375,14 +489,14 @@ mod tests {
         assert_eq!(c.pr, CODE + 2);
         c.step(&mut b);
         assert_eq!(c.pc, CODE + 2);
-        let (mut c, mut b) = machine(&[0xa001, 0x0100, 0x1234]);
+        let (mut c, mut b) = machine(&[0xa001, 0x0100, 0x1234]); // BRA; MOVI20
         c.architecture = Architecture::Sh2a;
         c.step(&mut b);
-        assert_eq!(c.last_exception, Some(6));
+        assert_eq!(c.last_exception, Some(vector::SLOT_ILLEGAL));
     }
     #[test]
     fn zero_and_large_negative_shifts_are_defined() {
-        let (mut c, mut b) = machine(&[0x412c, 0x412d, 0x412c]);
+        let (mut c, mut b) = machine(&[0x412c, 0x412d, 0x412c]); // SHAD, SHLD, SHAD R2,R1
         c.architecture = Architecture::Sh2a;
         c.r[1] = 1;
         c.r[2] = 0;
@@ -397,6 +511,7 @@ mod tests {
     }
     #[test]
     fn unsigned_displacement_load_and_long_pc() {
+        // MOVU.B @(3,R2),R1; MOVU.W @(4,R2),R3
         let (mut c, mut b) = machine(&[0x3121, 0x8003, 0x3321, 0x9002]);
         c.architecture = Architecture::Sh2a;
         c.r[2] = 0x200;
@@ -432,12 +547,12 @@ mod tests {
             assert_eq!(c.r[15], STACK, "R15 is not banked");
         }
         c.step(&mut b);
-        assert_eq!(c.last_exception, Some(16), "bank underflow");
+        assert_eq!(c.last_exception, Some(vector::BANK_UNDERFLOW));
         c.banks.clear();
-        for _ in 0..15 {
+        for _ in 0..super::BANKS {
             assert!(c.save_interrupt_bank(64));
         }
-        assert!(!c.save_interrupt_bank(64), "15 banks");
+        assert!(!c.save_interrupt_bank(64), "all banks taken");
     }
 
     #[test]
@@ -449,7 +564,7 @@ mod tests {
         // A branch extension there is a slot illegal instruction.
         let (mut c, mut b) = sh2a(&[0xa002, 0x006b]); // BRA; RTS/N
         c.step(&mut b);
-        assert_eq!(c.last_exception, Some(6));
+        assert_eq!(c.last_exception, Some(vector::SLOT_ILLEGAL));
     }
 
     #[test]
@@ -460,7 +575,7 @@ mod tests {
             (c.r[0], c.r[1]) = (3, 9);
             assert!(c.save_interrupt_bank(64));
             c.step(&mut b);
-            assert_eq!(c.last_exception, Some(6), "{code:04x}");
+            assert_eq!(c.last_exception, Some(vector::SLOT_ILLEGAL), "{code:04x}");
             assert_eq!(b.read32(STACK - 8), CODE + 8);
             assert_eq!((c.r[1], c.banks.len()), (9, 1), "not executed");
         }
@@ -491,7 +606,7 @@ mod tests {
     fn resbank_takes_the_registers_from_the_stack_after_an_overflow() {
         let (mut c, mut b) = sh2a(&[0x005b]);
         assert!(c.save_interrupt_bank(64));
-        c.sr |= crate::cpu::SR_BO;
+        c.sr |= SR_BO;
         c.r[15] = STACK - 19 * 4;
         for k in 0..19 {
             b.write32(STACK - 19 * 4 + 4 * k, 100 + k);
@@ -501,7 +616,7 @@ mod tests {
         // Manual 6.3.30: then PR, GBR, MACH and MACL.
         assert_eq!((c.pr, c.gbr, c.mach, c.macl), (115, 116, 117, 118));
         assert_eq!((c.r[15], c.banks.len()), (STACK, 1), "the banks stay");
-        assert_ne!(c.sr & crate::cpu::SR_BO, 0, "only RTE and LDC change BO");
+        assert_ne!(c.sr & SR_BO, 0, "only RTE and LDC change BO");
     }
 
     #[test]
@@ -513,11 +628,11 @@ mod tests {
         assert_eq!((c.r[1], c.r[2]), (0x5555_5555, -3i32 as u32));
         let (mut c, mut b) = sh2a(&[0x4184]);
         c.step(&mut b);
-        assert_eq!(c.last_exception, Some(17), "by zero");
+        assert_eq!(c.last_exception, Some(vector::DIVIDE_BY_ZERO));
         let (mut c, mut b) = sh2a(&[0x4194]);
         (c.r[0], c.r[1]) = (u32::MAX, 0x8000_0000);
         c.step(&mut b);
-        assert_eq!(c.last_exception, Some(18), "overflow");
+        assert_eq!(c.last_exception, Some(vector::DIVIDE_OVERFLOW));
     }
 
     #[test]
@@ -557,9 +672,9 @@ mod tests {
             (3, 255, true),
             (4, 65535, false),
         ] {
-            c.sr &= !(1 << 13);
+            c.sr &= !SR_CS;
             c.step(&mut b);
-            assert_eq!((c.r[r], c.sr >> 13 & 1 == 1), (value, clipped), "R{r}");
+            assert_eq!((c.r[r], c.sr & SR_CS != 0), (value, clipped), "R{r}");
         }
     }
 

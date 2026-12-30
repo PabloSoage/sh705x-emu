@@ -40,6 +40,13 @@ const CAUSE_V: u32 = 1 << 16;
 pub const FPSCR_WRITABLE: u32 = CAUSE_V | CAUSE_Z | ENABLE_V | ENABLE_Z | FLAG_V | FLAG_Z;
 /// FPSCR bits fixed at 1: DN (bit 18) and RM = 01.
 pub const FPSCR_FIXED: u32 = 0x0004_0001;
+/// FPSCR.RM on the SH-2A: set rounds toward zero, clear to nearest.
+const RM_ZERO: u32 = 1;
+/// FPSCR bits a program can change on the SH-2A: RM too, unlike the SH-2E. PR and SZ are
+/// kept, but this core does not execute double precision.
+const SH2A_FPSCR_WRITABLE: u32 = 0x003B_FFFF;
+/// FPSCR bits fixed at 1 on this SH-2A model: DN, denormals are zero.
+const SH2A_FPSCR_FIXED: u32 = 0x0004_0000;
 
 #[inline(always)]
 fn is_nan(x: u32) -> bool {
@@ -131,7 +138,7 @@ impl Out {
 
 impl Cpu {
     fn sh2a_nearest(&self) -> bool {
-        self.architecture == Architecture::Sh2a && self.fpscr & 1 == 0
+        self.architecture == Architecture::Sh2a && self.fpscr & RM_ZERO == 0
     }
     fn round_single(&self, value: f64) -> u32 {
         if self.sh2a_nearest() {
@@ -141,10 +148,8 @@ impl Cpu {
         }
     }
     fn load_fpscr(&mut self, value: u32) {
-        // SH-2A single-precision mode: RM is writable, unlike SH-2E.
-        // PR/SZ double-precision execution is not implemented by this core.
         self.fpscr = if self.architecture == Architecture::Sh2a {
-            (value & 0x003b_ffff) | 0x0004_0000
+            (value & SH2A_FPSCR_WRITABLE) | SH2A_FPSCR_FIXED
         } else {
             (value & FPSCR_WRITABLE) | FPSCR_FIXED
         };
@@ -626,8 +631,8 @@ mod sh2a_tests {
     fn rounding_mode_and_fused_mac() {
         let mut cpu = Cpu::new();
         cpu.architecture = Architecture::Sh2a;
-        cpu.load_fpscr(0x40000);
-        assert_eq!(cpu.fpscr & 1, 0);
+        cpu.load_fpscr(SH2A_FPSCR_FIXED);
+        assert_eq!(cpu.fpscr & RM_ZERO, 0);
         assert_eq!(
             cpu.fdiv(1f32.to_bits(), 3f32.to_bits()).value,
             (1f32 / 3f32).to_bits()
@@ -637,7 +642,7 @@ mod sh2a_tests {
             cpu.fmac(x, x, (-(1.0 + 2f32.powi(-22))).to_bits()).value,
             2f32.powi(-46).to_bits()
         );
-        cpu.load_fpscr(0x40001);
+        cpu.load_fpscr(SH2A_FPSCR_FIXED | RM_ZERO);
         assert_eq!(cpu.fdiv(1f32.to_bits(), 3f32.to_bits()).value, 0x3eaaaaaa);
     }
 }
