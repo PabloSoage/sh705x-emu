@@ -14,6 +14,7 @@ pub mod disasm;
 mod exec;
 mod fpu;
 pub mod sh2a;
+mod sh2a_fpu;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
