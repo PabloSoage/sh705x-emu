@@ -47,6 +47,8 @@ pub enum Sh2aOp {
     MovmuStore,
     MovmuLoad,
     Movrt,
+    /// Does nothing here: there is no cache.
+    Pref,
     // Arithmetic and shifts
     ClipsB,
     ClipsW,
@@ -57,6 +59,8 @@ pub enum Sh2aOp {
     Mulr,
     Shad,
     Shld,
+    /// Single precision only.
+    Fsqrt,
     // Bit manipulation
     Bclr,
     Bset,
@@ -130,6 +134,7 @@ pub const fn decode(code: u16) -> Option<Sh2aOp> {
                 0x0039 => Movrt,
                 0x004A => StcTbr,
                 0x007B => RtvN,
+                0x0083 => Pref,
                 0x404A => LdcTbr,
                 0x404B => JsrN,
                 0x4080 => Mulr,
@@ -149,6 +154,7 @@ pub const fn decode(code: u16) -> Option<Sh2aOp> {
                 0x40F1 => MovmlStore,
                 0x40F4 => MovmuLoad,
                 0x40F5 => MovmlLoad,
+                0xF06D => Fsqrt,
                 _ => match code {
                     0x005B => Resbank,
                     0x0068 => Nott,
@@ -170,7 +176,7 @@ const fn base_cycles(op: Sh2aOp) -> u64 {
         BitMem => 3,
         JsrN | RtsN | RtvN => 3,
         JsrNTbr => 5,
-        Resbank => 9,
+        Fsqrt | Resbank => 9,
         Divu => 34,
         Divs => 36,
         MovmlStore | MovmlLoad | MovmuStore | MovmuLoad => 0,
@@ -297,6 +303,7 @@ impl Cpu {
             MovmuStore => self.push_registers(bus, n, SP),
             MovmuLoad => self.pop_registers(bus, n, SP),
             Movrt => self.r[n] = self.t() ^ 1,
+            Pref => {}
             ClipsB => self.clip_signed(n, i8::MIN.into(), i8::MAX.into()),
             ClipsW => self.clip_signed(n, i16::MIN.into(), i16::MAX.into()),
             ClipuB => self.clip_unsigned(n, u8::MAX.into()),
@@ -319,6 +326,12 @@ impl Cpu {
             }
             Mulr => self.r[n] = self.r[n].wrapping_mul(self.r[0]),
             Shad | Shld => self.r[n] = shift(self.r[n], self.r[m], op == Shad),
+            Fsqrt => {
+                if self.step_fsqrt(n) {
+                    self.raise(bus, vector::FPU, next);
+                    return true;
+                }
+            }
             // On a register: Rn is in bits 7..4 here, the bit number in 2..0.
             Bclr => self.r[m] &= !(1 << (code & 7)),
             Bset => self.r[m] |= 1 << (code & 7),
@@ -786,5 +799,36 @@ mod tests {
         // RTE; NOP
         assert_eq!(cycles(Architecture::Sh2e, &[0x002b, 0x0009]), 5);
         assert_eq!(cycles(Architecture::Sh2a, &[0x002b, 0x0009]), 7);
+    }
+
+    #[test]
+    fn square_root_and_prefetch() {
+        // PREF @R1; FSQRT FR1, FR2, FR3, FR4
+        let (mut c, mut b) = sh2a(&[0x0183, 0xf16d, 0xf26d, 0xf36d, 0xf46d]);
+        for (n, x) in [(1, 9.0f32), (2, 5.0), (3, -0.0), (4, -1.0)] {
+            c.fr[n] = x.to_bits();
+        }
+        c.fpscr = crate::FPSCR_RESET & !1; // RM = 00: to nearest
+        let r = c.r;
+        for _ in 0..5 {
+            c.step(&mut b);
+        }
+        assert_eq!((c.r, c.exceptions, c.cycles), (r, 0, 1 + 4 * 9));
+        assert_eq!(c.fr[1], 3f32.to_bits());
+        assert_eq!(c.fr[2], 5f32.sqrt().to_bits());
+        assert_eq!(c.fr[3], (-0f32).to_bits());
+        assert_eq!(c.fr[4], crate::QNAN);
+        // Truncated under RM = 01: the root of 5 rounds up to nearest.
+        let (mut c, mut b) = sh2a(&[0xf16d]);
+        (c.fpscr, c.fr[1]) = (crate::FPSCR_RESET, 5f32.to_bits());
+        c.step(&mut b);
+        assert!(5f32.sqrt() as f64 > 5f64.sqrt(), "the host rounds up here");
+        assert_eq!(c.fr[1], 5f32.sqrt().to_bits() - 1);
+        // An enabled invalid operation leaves FRn and goes through vector 13.
+        let (mut c, mut b) = sh2a(&[0xf16d]);
+        (c.fpscr, c.fr[1]) = (crate::FPSCR_RESET | 1 << 11, (-1f32).to_bits());
+        c.step(&mut b);
+        assert_eq!(c.last_exception, Some(vector::FPU));
+        assert_eq!(c.fr[1], (-1f32).to_bits());
     }
 }

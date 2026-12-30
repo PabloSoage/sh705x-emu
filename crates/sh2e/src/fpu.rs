@@ -283,6 +283,33 @@ impl Cpu {
         }
     }
 
+    /// Square root of FRn, SH-2A only.
+    fn fsqrt(&mut self, frn: u32) -> Out {
+        if let Some(o) = self.nan_out(&[frn]) {
+            return o;
+        }
+        let a = flush(frn);
+        if a & !SIGN == 0 || a == INF {
+            return Out::ok(a);
+        }
+        if a & SIGN != 0 {
+            return Out::invalid(QNAN);
+        }
+        // Rounding the host's nearest double root is exact, as in `fdiv`: a - v*v, for a
+        // single v, is zero or far larger than the error of a double.
+        Out::ok(self.round_single(val(a).sqrt()))
+    }
+
+    /// Executes FSQRT FRn. Returns `true` if it signals an FPU exception.
+    pub(crate) fn step_fsqrt(&mut self, n: usize) -> bool {
+        let o = self.fsqrt(self.fr[n]);
+        if self.fpu_status(o.invalid, o.div_zero) {
+            return true;
+        }
+        self.fr[n] = o.value;
+        false
+    }
+
     /// FCMP/EQ and FCMP/GT: (result for T, invalid).
     fn fcmp(&mut self, frn: u32, frm: u32, gt: bool) -> (bool, bool) {
         if is_nan(frn) || is_nan(frm) {
