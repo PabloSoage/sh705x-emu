@@ -15,7 +15,7 @@ pub const BANKED_REGS: usize = 15;
 const SP: usize = 15;
 
 /// The registers an interrupt saves in a bank, and RESBANK restores. R15 is not one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[allow(missing_docs)] // the registers' own names
 pub struct Bank {
     pub r: [u32; BANKED_REGS],
@@ -25,6 +25,21 @@ pub struct Bank {
     pub pr: u32,
     /// Vector table address offset of the interrupt. RESBANK does not restore it.
     pub vto: u32,
+}
+
+impl Bank {
+    /// The register at an entry number of LDBANK and STBANK (manual figure 7.4).
+    fn entry(&mut self, number: usize) -> Option<&mut u32> {
+        Some(match number {
+            0..BANKED_REGS => &mut self.r[number],
+            15 => &mut self.mach,
+            16 => &mut self.vto,
+            17 => &mut self.pr,
+            18 => &mut self.gbr,
+            19 => &mut self.macl,
+            _ => return None,
+        })
+    }
 }
 
 /// One instruction the SH-2A adds, without its operands (those stay in the code bits).
@@ -78,6 +93,8 @@ pub enum Sh2aOp {
     StcTbr,
     Nott,
     Resbank,
+    Ldbank,
+    Stbank,
 }
 
 impl Sh2aOp {
@@ -149,6 +166,8 @@ pub const fn decode(code: u16) -> Option<Sh2aOp> {
                 0x40AB => MovLStoreInc,
                 0x40CB => MovBLoadDec,
                 0x40DB => MovWLoadDec,
+                0x40E1 => Stbank,
+                0x40E5 => Ldbank,
                 0x40EB => MovLLoadDec,
                 0x40F0 => MovmuStore,
                 0x40F1 => MovmlStore,
@@ -176,6 +195,8 @@ const fn base_cycles(op: Sh2aOp) -> u64 {
         BitMem => 3,
         JsrN | RtsN | RtvN => 3,
         JsrNTbr => 5,
+        Ldbank => 6,
+        Stbank => 7,
         Fsqrt | Resbank => 9,
         Divu => 34,
         Divs => 36,
@@ -217,20 +238,29 @@ fn shift(value: u32, count: u32, arithmetic: bool) -> u32 {
 impl Cpu {
     /// Save the registers banked by an SH-2A interrupt. Returns false if full.
     pub fn save_interrupt_bank(&mut self, vector: u32) -> bool {
-        if self.banks.len() >= BANKS {
+        let Some(bank) = self.banks.get_mut(self.bank_number) else {
             return false;
-        }
+        };
         let mut r = [0; BANKED_REGS];
         r.copy_from_slice(&self.r[..BANKED_REGS]);
-        self.banks.push(Bank {
+        *bank = Bank {
             r,
             gbr: self.gbr,
             mach: self.mach,
             macl: self.macl,
             pr: self.pr,
             vto: vector * 4,
-        });
+        };
+        self.bank_number += 1;
         true
+    }
+
+    /// The register LDBANK and STBANK mean by `address`: the bank in bits 15..7, the entry
+    /// in 6..2 (manual 7.4.2). `None` if there is no such bank or entry. The manual does
+    /// not say what happens then: here LDBANK reads 0 and STBANK writes nothing.
+    fn bank_entry(&mut self, address: u32) -> Option<&mut u32> {
+        let bank = self.banks.get_mut((address >> 7 & 0x1FF) as usize)?;
+        bank.entry((address >> 2 & 0x1F) as usize)
     }
 
     /// Execute an extension, if recognized; `target` is present in a delay slot.
@@ -370,15 +400,24 @@ impl Cpu {
                 self.macl = self.pop(bus, SP);
             }
             Resbank => {
-                let Some(bank) = self.banks.pop() else {
+                if self.bank_number == 0 {
                     self.raise(bus, vector::BANK_UNDERFLOW, pc);
                     return true;
-                };
+                }
+                self.bank_number -= 1;
+                let bank = self.banks[self.bank_number];
                 self.r[..BANKED_REGS].copy_from_slice(&bank.r);
                 self.gbr = bank.gbr;
                 self.mach = bank.mach;
                 self.macl = bank.macl;
                 self.pr = bank.pr;
+            }
+            Ldbank => self.r[0] = self.bank_entry(self.r[n]).map_or(0, |entry| *entry),
+            Stbank => {
+                let value = self.r[0];
+                if let Some(entry) = self.bank_entry(self.r[n]) {
+                    *entry = value;
+                }
             }
         }
         self.pc = next;
@@ -588,7 +627,7 @@ mod tests {
         }
         c.step(&mut b);
         assert_eq!(c.last_exception, Some(vector::BANK_UNDERFLOW));
-        c.banks.clear();
+        c.bank_number = 0;
         for _ in 0..super::BANKS {
             assert!(c.save_interrupt_bank(64));
         }
@@ -617,7 +656,7 @@ mod tests {
             c.step(&mut b);
             assert_eq!(c.last_exception, Some(vector::SLOT_ILLEGAL), "{code:04x}");
             assert_eq!(b.read32(STACK - 8), CODE + 8);
-            assert_eq!((c.r[1], c.banks.len()), (9, 1), "not executed");
+            assert_eq!((c.r[1], c.bank_number), (9, 1), "not executed");
         }
     }
 
@@ -655,7 +694,7 @@ mod tests {
         assert!(c.r[..15].iter().copied().eq(100..115));
         // Manual 6.3.30: then PR, GBR, MACH and MACL.
         assert_eq!((c.pr, c.gbr, c.mach, c.macl), (115, 116, 117, 118));
-        assert_eq!((c.r[15], c.banks.len()), (STACK, 1), "the banks stay");
+        assert_eq!((c.r[15], c.bank_number), (STACK, 1), "the banks stay");
         assert_eq!(c.cycles, 19);
         assert_ne!(c.sr & SR_BO, 0, "only RTE and LDC change BO");
     }
@@ -845,5 +884,56 @@ mod tests {
         c.r[1] = u32::MAX;
         c.step(&mut b);
         assert_eq!(c.fpscr, 0x005f_ffff);
+    }
+
+    #[test]
+    fn ldbank_and_stbank_reach_every_register_of_any_bank() {
+        // LDBANK @R1,R0; STBANK R0,@R1
+        let (mut c, mut b) = sh2a(&[0x41e5, 0x41e1]);
+        for (r, value) in c.r[..15].iter_mut().zip(0x100..) {
+            *r = value;
+        }
+        (c.mach, c.pr, c.gbr, c.macl) = (0x10f, 0x111, 0x112, 0x113);
+        for _ in 0..3 {
+            assert!(c.save_interrupt_bank(0x110 / 4));
+        }
+        for entry in 0..20 {
+            // Bank 2, as in the manual's example: H'108 is its R2.
+            c.pc = CODE;
+            c.r[1] = 0x100 + 4 * entry;
+            let before = c.cycles;
+            c.step(&mut b);
+            assert_eq!(c.r[0], 0x100 + entry);
+            assert_eq!(c.cycles - before, 6);
+            c.r[0] = 0x200 + entry;
+            c.step(&mut b);
+            assert_eq!(c.cycles - before, 6 + 7);
+        }
+        let bank = c.banks[2];
+        assert!(bank.r.into_iter().eq(0x200..0x20f));
+        assert_eq!((bank.mach, bank.vto, bank.pr), (0x20f, 0x210, 0x211));
+        assert_eq!((bank.gbr, bank.macl), (0x212, 0x213));
+        assert_eq!(c.banks[1].r[2], 0x102, "the other banks stay");
+        assert_eq!(c.bank_number, 3);
+
+        // A bank not in use can be reached too; one that does not exist reads as 0.
+        for (address, expected) in [(14 << 7, 7), (15 << 7, 0), (14 << 7 | 20 << 2, 0)] {
+            (c.pc, c.r[0], c.r[1]) = (CODE + 2, 7, address);
+            c.step(&mut b);
+            (c.pc, c.r[0]) = (CODE, 1);
+            c.step(&mut b);
+            assert_eq!(c.r[0], expected, "{address:x}");
+        }
+        assert_eq!(c.last_exception, None);
+    }
+
+    #[test]
+    fn resbank_restores_what_stbank_wrote() {
+        let (mut c, mut b) = sh2a(&[0x41e1, 0x005b]); // STBANK R0,@R1; RESBANK
+        assert!(c.save_interrupt_bank(64));
+        (c.r[0], c.r[1]) = (0x1234_5678, 5 << 2);
+        c.step(&mut b);
+        c.step(&mut b);
+        assert_eq!((c.r[5], c.bank_number), (0x1234_5678, 0));
     }
 }

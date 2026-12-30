@@ -1,5 +1,5 @@
 use crate::Bus;
-use crate::sh2a::Bank;
+use crate::sh2a::{BANKS, Bank};
 
 /// T bit of SR.
 pub const SR_T: u32 = 0x0000_0001;
@@ -102,8 +102,10 @@ pub struct Cpu {
     pub architecture: Architecture,
     /// SH-2A table base for JSR/N.
     pub tbr: u32,
-    /// SH-2A register banks in use, the last one saved at the end.
-    pub banks: Vec<Bank>,
+    /// SH-2A register banks. The ones in use come first, but LDBANK and STBANK reach all.
+    pub banks: Box<[Bank; BANKS]>,
+    /// SH-2A register banks in use: the next interrupt to save in one takes this number.
+    pub bank_number: usize,
     /// General registers R0..R15; R15 is the stack pointer.
     pub r: [u32; 16],
     /// Status register.
@@ -161,7 +163,8 @@ impl Cpu {
         Self {
             architecture: Architecture::Sh2e,
             tbr: 0,
-            banks: Vec::new(),
+            banks: Box::new([Bank::default(); BANKS]),
+            bank_number: 0,
             r: [0; 16],
             sr: 0,
             gbr: 0,
