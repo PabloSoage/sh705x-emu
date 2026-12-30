@@ -3,9 +3,8 @@
 //! Reference: Renesas REJ09B0051-0300, section 6.3. The SH-2E decode table
 //! ([`crate::decode`]) remains unchanged: a code [`decode`] does not know goes on to it.
 //! Unsupported extensions still raise illegal instruction; this module does not claim
-//! complete SH2A-FPU support. Cycle counts are approximate: some instructions take more
-//! in the manual (RESBANK, MULR, the bit operations in memory, long MOVML and MOVMU).
-use crate::decode::{m, n};
+//! complete SH2A-FPU support.
+use crate::decode::{Op, m, n};
 use crate::{Bus, Cpu, SR_BO, SR_CS, vector};
 
 /// Register banks for interrupts.
@@ -14,11 +13,6 @@ pub const BANKS: usize = 15;
 pub const BANKED_REGS: usize = 15;
 /// The register that is the stack pointer. MOVML and MOVMU transfer PR in its place.
 const SP: usize = 15;
-/// Cycles of a branch without a delay slot. JSR/N through TBR counts the same, though the
-/// manual gives it 5.
-const BRANCH_CYCLES: u64 = 3;
-/// Cycles of DIVU. DIVS counts the same, though the manual gives it 36.
-const DIVIDE_CYCLES: u64 = 34;
 
 /// The registers an interrupt saves in a bank, and RESBANK restores. R15 is not one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,15 +90,19 @@ impl Sh2aOp {
         if self.is_long() { 4 } else { 2 }
     }
 
-    const fn is_branch(self) -> bool {
-        matches!(self, Self::JsrN | Self::JsrNTbr | Self::RtsN | Self::RtvN)
-    }
-
     /// Not allowed in a delay slot (manual 3.7.3).
     const fn illegal_in_slot(self) -> bool {
-        self.is_branch()
-            || self.is_long()
-            || matches!(self, Self::Resbank | Self::Divs | Self::Divu)
+        self.is_long()
+            || matches!(
+                self,
+                Self::JsrN
+                    | Self::JsrNTbr
+                    | Self::RtsN
+                    | Self::RtvN
+                    | Self::Resbank
+                    | Self::Divs
+                    | Self::Divu
+            )
     }
 }
 
@@ -162,6 +160,39 @@ pub const fn decode(code: u16) -> Option<Sh2aOp> {
     })
 }
 
+/// Minimum execution cycles of the extensions, from tables 2.12 to 2.20 of the SH72531
+/// hardware manual, R01UH0267EJ0300 (no wait states, no contention). MOVML and MOVMU take
+/// "1 to 16" there: read here as one for each register, counted where they are executed.
+const fn base_cycles(op: Sh2aOp) -> u64 {
+    use Sh2aOp::*;
+    match op {
+        Mulr => 2,
+        BitMem => 3,
+        JsrN | RtsN | RtvN => 3,
+        JsrNTbr => 5,
+        Resbank => 9,
+        Divu => 34,
+        Divs => 36,
+        MovmlStore | MovmlLoad | MovmuStore | MovmuLoad => 0,
+        _ => 1,
+    }
+}
+
+/// The same for an instruction both architectures have, from the same tables: only some
+/// differ from the SH-2E's.
+pub(crate) const fn shared_cycles(op: Op) -> u64 {
+    match op {
+        Op::LdcLGbr | Op::LdcLVbr | Op::StcLGbr | Op::StcLVbr => 1,
+        Op::StcSr => 2,
+        Op::LdcSr | Op::TasB => 3,
+        Op::MacL => 4,
+        Op::LdcLSr | Op::Sleep | Op::Trapa => 5,
+        Op::Rte => 6,
+        Op::Fdiv => 10,
+        _ => crate::exec::base_cycles(op),
+    }
+}
+
 /// SHAD and SHLD: left by a positive count. A negative one shifts right by its two's
 /// complement in the low five bits, where 0 stands for 32: only the sign is left, or
 /// nothing.
@@ -204,7 +235,7 @@ impl Cpu {
             return false;
         };
         self.instructions += 1;
-        self.cycles += if op.is_branch() { BRANCH_CYCLES } else { 1 };
+        self.cycles += base_cycles(op);
         if let Some(target) = target
             && op.illegal_in_slot()
         {
@@ -285,8 +316,6 @@ impl Cpu {
                     self.raise(bus, vector::DIVIDE_OVERFLOW, pc);
                     return true;
                 };
-                // One is counted above; a division that raises an exception stops there.
-                self.cycles += DIVIDE_CYCLES - 1;
             }
             Mulr => self.r[n] = self.r[n].wrapping_mul(self.r[0]),
             Shad | Shld => self.r[n] = shift(self.r[n], self.r[m], op == Shad),
@@ -323,6 +352,8 @@ impl Cpu {
             Nott => self.set_t(self.t() == 0),
             // After an overflow the registers are on the stack (manual 6.3.30).
             Resbank if self.sr & SR_BO != 0 => {
+                // 19 in all.
+                self.cycles += 10;
                 for k in 0..BANKED_REGS {
                     self.r[k] = self.pop(bus, SP);
                 }
@@ -405,6 +436,7 @@ impl Cpu {
     fn push_registers<B: Bus>(&mut self, bus: &mut B, first: usize, last: usize) {
         for k in (first..=last).rev() {
             let value = if k == SP { self.pr } else { self.r[k] };
+            self.cycles += 1;
             self.r[SP] = self.r[SP].wrapping_sub(4);
             self.wr32(bus, self.r[SP], value);
         }
@@ -413,6 +445,7 @@ impl Cpu {
     /// Pops registers `first` up to `last`, with PR in R15's place.
     fn pop_registers<B: Bus>(&mut self, bus: &mut B, first: usize, last: usize) {
         for k in first..=last {
+            self.cycles += 1;
             let value = self.rd32(bus, self.r[SP]);
             self.r[SP] = self.r[SP].wrapping_add(4);
             if k == SP {
@@ -616,6 +649,7 @@ mod tests {
         // Manual 6.3.30: then PR, GBR, MACH and MACL.
         assert_eq!((c.pr, c.gbr, c.mach, c.macl), (115, 116, 117, 118));
         assert_eq!((c.r[15], c.banks.len()), (STACK, 1), "the banks stay");
+        assert_eq!(c.cycles, 19);
         assert_ne!(c.sr & SR_BO, 0, "only RTE and LDC change BO");
     }
 
@@ -693,5 +727,64 @@ mod tests {
         assert_eq!((c.r[1], b.read16(0x200)), (0x202, 0x8001));
         c.step(&mut b);
         assert_eq!((c.r[1], c.r[0]), (0x200, 0xffff_8001), "sign extended");
+    }
+
+    /// Cycles of one instruction at CODE, with every register at an aligned address.
+    fn cycles(architecture: Architecture, code: &[u16]) -> u64 {
+        let (mut c, mut b) = machine(code);
+        c.architecture = architecture;
+        c.r = [0x400; 16];
+        c.step(&mut b);
+        c.cycles
+    }
+
+    #[test]
+    fn extensions_take_the_manuals_cycles() {
+        for (code, expected) in [
+            (&[0x4180][..], 2),    // MULR R0,R1
+            (&[0x4184], 34),       // DIVU R0,R1
+            (&[0x4194], 36),       // DIVS R0,R1
+            (&[0x3109, 0], 3),     // BCLR.B #0,@(0,R1)
+            (&[0x8610], 1),        // BCLR #0,R1
+            (&[0x414b], 3),        // JSR/N @R1
+            (&[0x8300], 5),        // JSR/N @@(0,TBR)
+            (&[0x006b], 3),        // RTS/N
+            (&[0x017b], 3),        // RTV/N R1
+            (&[0x0110, 0x100], 1), // MOVI20
+            // One a register: R0..R3; R0..R14 and PR; R12..R14 and PR; PR alone
+            (&[0x43f1], 4),
+            (&[0x4ff5], 16),
+            (&[0x4cf0], 4),
+            (&[0x4ff4], 1),
+        ] {
+            assert_eq!(cycles(Architecture::Sh2a, code), expected, "{code:04x?}");
+        }
+        let (mut c, mut b) = sh2a(&[0x005b]); // RESBANK
+        assert!(c.save_interrupt_bank(64));
+        c.step(&mut b);
+        assert_eq!(c.cycles, 9);
+    }
+
+    #[test]
+    fn instructions_of_both_architectures_take_each_ones_cycles() {
+        for (code, sh2e, sh2a) in [
+            (0x4107, 3, 5),   // LDC.L @R1+,SR
+            (0x410e, 1, 3),   // LDC R1,SR
+            (0x4117, 3, 1),   // LDC.L @R1+,GBR
+            (0x4113, 2, 1),   // STC.L GBR,@-R1
+            (0x0102, 1, 2),   // STC SR,R1
+            (0x012f, 3, 4),   // MAC.L @R2+,@R1+
+            (0x411b, 4, 3),   // TAS.B @R1
+            (0xc320, 8, 5),   // TRAPA #32
+            (0x001b, 3, 5),   // SLEEP
+            (0xf123, 13, 10), // FDIV FR2,FR1
+            (0x312c, 1, 1),   // ADD R2,R1
+        ] {
+            assert_eq!(cycles(Architecture::Sh2e, &[code]), sh2e, "{code:04x}");
+            assert_eq!(cycles(Architecture::Sh2a, &[code]), sh2a, "{code:04x}");
+        }
+        // RTE; NOP
+        assert_eq!(cycles(Architecture::Sh2e, &[0x002b, 0x0009]), 5);
+        assert_eq!(cycles(Architecture::Sh2a, &[0x002b, 0x0009]), 7);
     }
 }

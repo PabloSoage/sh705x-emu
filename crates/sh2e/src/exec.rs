@@ -34,7 +34,7 @@ fn sext16(v: u16) -> u32 {
 
 /// Minimum execution cycles from tables 2.12 to 2.19 (no wait states, no contention).
 /// Taken conditional branches add their extra cycles where they are executed.
-const fn base_cycles(op: Op) -> u64 {
+pub(crate) const fn base_cycles(op: Op) -> u64 {
     match op {
         Op::Bra | Op::Braf | Op::Bsr | Op::Bsrf | Op::Jmp | Op::Jsr | Op::Rts => 2,
         Op::DmulsL | Op::DmuluL | Op::MulL => 2,
@@ -116,8 +116,7 @@ impl Cpu {
             return;
         }
         let (code, Decoded { op, info: i, .. }) = bus.fetch_decoded(pc);
-        self.instructions += 1;
-        self.cycles += (i & 0x1F) as u64;
+        self.count(op, i);
         let next = pc.wrapping_add(2);
         let mut block = i & BLOCKS != 0;
         match self.exec(bus, op, code, pc, next) {
@@ -132,6 +131,17 @@ impl Cpu {
             self.raise(bus, vector::CPU_ADDRESS_ERROR, resume);
         }
         self.irq_block = block;
+    }
+
+    /// Counts an instruction and its base cycles; `info` is as in [`INFO`].
+    #[inline(always)]
+    fn count(&mut self, op: Op, info: u8) {
+        self.instructions += 1;
+        self.cycles += if self.architecture == crate::Architecture::Sh2a {
+            crate::sh2a::shared_cycles(op)
+        } else {
+            (info & 0x1F) as u64
+        };
     }
 
     /// Runs up to `count` instructions (delay slots included) or until asleep. Returns the
@@ -152,8 +162,7 @@ impl Cpu {
             return self.irq_block;
         }
         let (code, Decoded { op, info: i, .. }) = bus.fetch_decoded(slot);
-        self.instructions += 1;
-        self.cycles += (i & 0x1F) as u64;
+        self.count(op, i);
         if i & SLOT_ILLEGAL != 0 {
             // Manual 6.5.3: the saved PC is the branch's jump address.
             self.raise(bus, vector::SLOT_ILLEGAL, target);
