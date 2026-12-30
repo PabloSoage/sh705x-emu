@@ -354,6 +354,9 @@ pub fn session(
     let mut sent = 0usize;
     let mut queue: VecDeque<Frame> = VecDeque::new();
     loop {
+        if let Some(error) = link.failure() {
+            return Err(std::io::Error::other(error));
+        }
         let mut busy = false;
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(()),
