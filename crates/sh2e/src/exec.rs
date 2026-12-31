@@ -8,7 +8,7 @@
 
 use crate::cpu::{SR_M, SR_Q, SR_S, vector};
 use crate::decode::{DECODE, Op, disp4, imm8, m, n, sdisp12, simm8};
-use crate::{Bus, Cpu};
+use crate::{Architecture, Bus, Cpu};
 
 /// What happens to the PC after an instruction.
 pub(crate) enum Flow {
@@ -34,7 +34,7 @@ fn sext16(v: u16) -> u32 {
 
 /// Minimum execution cycles from tables 2.12 to 2.19 (no wait states, no contention).
 /// Taken conditional branches add their extra cycles where they are executed.
-const fn base_cycles(op: Op) -> u64 {
+pub(crate) const fn base_cycles(op: Op) -> u64 {
     match op {
         Op::Bra | Op::Braf | Op::Bsr | Op::Bsrf | Op::Jmp | Op::Jsr | Op::Rts => 2,
         Op::DmulsL | Op::DmuluL | Op::MulL => 2,
@@ -112,14 +112,12 @@ impl Cpu {
             self.raise(bus, vector::CPU_ADDRESS_ERROR, pc);
             return;
         }
-        if self.architecture == crate::Architecture::Sh2a && self.step_sh2a(bus, pc, None) {
+        if self.is_sh2a::<B>() && self.step_sh2a(bus, pc, None) {
             return;
         }
         let (code, Decoded { op, info: i, .. }) = bus.fetch_decoded(pc);
-        self.instructions += 1;
-        self.cycles += (i & 0x1F) as u64;
+        let mut block = self.count::<B>(op, i);
         let next = pc.wrapping_add(2);
-        let mut block = i & BLOCKS != 0;
         match self.exec(bus, op, code, pc, next) {
             Flow::Next => self.pc = next,
             Flow::Jump(t) => self.pc = t,
@@ -132,6 +130,32 @@ impl Cpu {
             self.raise(bus, vector::CPU_ADDRESS_ERROR, resume);
         }
         self.irq_block = block;
+    }
+
+    /// Whether to run as an SH-2A. Known at compile time to be false on a bus without
+    /// [`Bus::SH2A`].
+    #[inline(always)]
+    fn is_sh2a<B: Bus>(&self) -> bool {
+        debug_assert!(
+            B::SH2A || self.architecture == Architecture::Sh2e,
+            "an SH-2A on a bus that is only for an SH-2E"
+        );
+        B::SH2A && self.architecture == Architecture::Sh2a
+    }
+
+    /// Counts an instruction and its base cycles; `info` is as in [`INFO`]. Returns whether
+    /// it blocks interrupts: on the SH-2A none does, only a delayed branch until its slot is
+    /// done (hardware manual R01UH0267EJ0300, 7.7).
+    #[inline(always)]
+    fn count<B: Bus>(&mut self, op: Op, info: u8) -> bool {
+        self.instructions += 1;
+        if self.is_sh2a::<B>() {
+            self.cycles += crate::sh2a::shared_cycles(op);
+            false
+        } else {
+            self.cycles += (info & 0x1F) as u64;
+            info & BLOCKS != 0
+        }
     }
 
     /// Runs up to `count` instructions (delay slots included) or until asleep. Returns the
@@ -147,13 +171,11 @@ impl Cpu {
     /// Executes the instruction in the delay slot at `slot`, then jumps to `target`.
     /// Returns whether the slot instruction blocks interrupts.
     fn delay_slot<B: Bus>(&mut self, bus: &mut B, slot: u32, target: u32) -> bool {
-        if self.architecture == crate::Architecture::Sh2a && self.step_sh2a(bus, slot, Some(target))
-        {
-            return self.irq_block;
+        if self.is_sh2a::<B>() && self.step_sh2a(bus, slot, Some(target)) {
+            return false;
         }
         let (code, Decoded { op, info: i, .. }) = bus.fetch_decoded(slot);
-        self.instructions += 1;
-        self.cycles += (i & 0x1F) as u64;
+        let block = self.count::<B>(op, i);
         if i & SLOT_ILLEGAL != 0 {
             // Manual 6.5.3: the saved PC is the branch's jump address.
             self.raise(bus, vector::SLOT_ILLEGAL, target);
@@ -167,7 +189,7 @@ impl Cpu {
             Flow::Done => {}
             Flow::Jump(_) | Flow::Delayed(_) => unreachable!("branches are illegal in a slot"),
         }
-        i & BLOCKS != 0
+        block
     }
 
     /// Executes `op` at `addr`. `next` is where execution continues afterwards: `addr + 2`,

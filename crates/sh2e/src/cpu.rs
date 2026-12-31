@@ -1,4 +1,5 @@
 use crate::Bus;
+use crate::sh2a::Bank;
 
 /// T bit of SR.
 pub const SR_T: u32 = 0x0000_0001;
@@ -34,6 +35,12 @@ pub mod vector {
     pub const NMI: u32 = 11;
     /// FPU exception.
     pub const FPU: u32 = 13;
+    /// SH-2A: RESBANK with no register bank saved.
+    pub const BANK_UNDERFLOW: u32 = 16;
+    /// SH-2A: DIVS or DIVU by zero.
+    pub const DIVIDE_BY_ZERO: u32 = 17;
+    /// SH-2A: DIVS of H'80000000 by -1.
+    pub const DIVIDE_OVERFLOW: u32 = 18;
 }
 
 /// Entries of the exception vector table used at reset (manual section 6).
@@ -90,12 +97,13 @@ pub enum Architecture {
 /// host FPU must not touch the values on the way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cpu {
-    /// Instruction-set variant, preserved across reset.
+    /// Instruction-set variant, preserved across reset. An SH-2A needs a bus
+    /// that allows it ([`Bus::SH2A`]).
     pub architecture: Architecture,
     /// SH-2A table base for JSR/N.
     pub tbr: u32,
-    /// SH-2A interrupt bank stack: R0..R14,GBR,MACH,MACL,PR,VTO.
-    pub banks: Vec<[u32; 20]>,
+    /// SH-2A register banks in use, the last one saved at the end.
+    pub banks: Vec<Bank>,
     /// General registers R0..R15; R15 is the stack pointer.
     pub r: [u32; 16],
     /// Status register.

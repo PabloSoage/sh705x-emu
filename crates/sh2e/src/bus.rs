@@ -7,6 +7,11 @@
 /// Alignment is the CPU's business: it raises an address error before calling the bus
 /// with a misaligned word or longword address.
 pub trait Bus {
+    /// Whether an SH-2A may run on this bus. The bus of a chip that is an SH-2E can say no:
+    /// the core then does not look at [`Cpu::architecture`](crate::Cpu::architecture) for
+    /// each instruction, and the choice costs that chip nothing.
+    const SH2A: bool = true;
+
     /// Reads one byte.
     fn read8(&mut self, addr: u32) -> u8;
     /// Reads a 16-bit word from an even address.

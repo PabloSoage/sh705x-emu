@@ -1133,6 +1133,9 @@ impl Chip {
 }
 
 impl Bus for Chip {
+    /// Both models are an SH-2E.
+    const SH2A: bool = false;
+
     #[inline(always)]
     fn read8(&mut self, addr: u32) -> u8 {
         self.read::<1>(addr)[0]
