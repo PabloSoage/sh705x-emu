@@ -1,9 +1,8 @@
-//! SH-2A integer extensions, for a [`Cpu`] whose architecture is `Sh2a`.
+//! SH-2A extensions outside the FPU ([`crate::sh2a_fpu`]), for a [`Cpu`] whose architecture is `Sh2a`.
 //!
 //! Reference: Renesas REJ09B0051-0300, section 6.3. The SH-2E decode table
 //! ([`crate::decode`]) remains unchanged: a code [`decode`] does not know goes on to it.
-//! Unsupported extensions still raise illegal instruction; this module does not claim
-//! complete SH2A-FPU support.
+//! A code neither knows raises illegal instruction.
 use crate::decode::{Op, m, n};
 use crate::{Bus, Cpu, SR_BO, SR_CS, vector};
 
@@ -74,8 +73,6 @@ pub enum Sh2aOp {
     Mulr,
     Shad,
     Shld,
-    /// Single precision only.
-    Fsqrt,
     // Bit manipulation
     Bclr,
     Bset,
@@ -173,7 +170,6 @@ pub const fn decode(code: u16) -> Option<Sh2aOp> {
                 0x40F1 => MovmlStore,
                 0x40F4 => MovmuLoad,
                 0x40F5 => MovmlLoad,
-                0xF06D => Fsqrt,
                 _ => match code {
                     0x005B => Resbank,
                     0x0068 => Nott,
@@ -197,7 +193,7 @@ const fn base_cycles(op: Sh2aOp) -> u64 {
         JsrNTbr => 5,
         Ldbank => 6,
         Stbank => 7,
-        Fsqrt | Resbank => 9,
+        Resbank => 9,
         Divu => 34,
         Divs => 36,
         MovmlStore | MovmlLoad | MovmuStore | MovmuLoad => 0,
@@ -267,6 +263,10 @@ impl Cpu {
     pub(crate) fn step_sh2a<B: Bus>(&mut self, bus: &mut B, pc: u32, target: Option<u32>) -> bool {
         use Sh2aOp::*;
         let code = bus.fetch16(pc);
+        if code >> 12 == 0xF {
+            self.step_sh2a_fpu(bus, code, pc, target);
+            return true;
+        }
         let Some(op) = decode(code) else {
             return false;
         };
@@ -356,12 +356,6 @@ impl Cpu {
             }
             Mulr => self.r[n] = self.r[n].wrapping_mul(self.r[0]),
             Shad | Shld => self.r[n] = shift(self.r[n], self.r[m], op == Shad),
-            Fsqrt => {
-                if self.step_fsqrt(n) {
-                    self.raise(bus, vector::FPU, next);
-                    return true;
-                }
-            }
             // On a register: Rn is in bits 7..4 here, the bit number in 2..0.
             Bclr => self.r[m] &= !(1 << (code & 7)),
             Bset => self.r[m] |= 1 << (code & 7),
@@ -435,17 +429,24 @@ impl Cpu {
         let disp = u32::from(second & 0x0FFF);
         let (rn, rm) = (self.r[n], self.r[m]);
         let at = |base: u32, size: u32| base.wrapping_add(disp * size);
+        let size = self.fmov_size();
         match second >> 12 {
-            // MOV.B, MOV.W, MOV.L Rm and FMOV.S FRm to @(disp12,Rn)
+            // MOV.B, MOV.W, MOV.L Rm and FMOV FRm or DRm to @(disp12,Rn)
             0x0 => self.wr8(bus, at(rn, 1), rm),
             0x1 => self.wr16(bus, at(rn, 2), rm),
             0x2 => self.wr32(bus, at(rn, 4), rm),
-            0x3 => self.wr32(bus, at(rn, 4), self.fr[m]),
-            // MOV.B, MOV.W, MOV.L and FMOV.S from @(disp12,Rm), sign extended
+            0x3 if self.fmov_register(m) => {
+                self.cycles += u64::from(size / 4 - 1);
+                self.fmov_store(bus, at(rn, size), m);
+            }
+            // MOV.B, MOV.W, MOV.L and FMOV from @(disp12,Rm), sign extended
             0x4 => self.r[n] = self.rd8(bus, at(rm, 1)) as i8 as i32 as u32,
             0x5 => self.r[n] = self.rd16(bus, at(rm, 2)) as i16 as i32 as u32,
             0x6 => self.r[n] = self.rd32(bus, at(rm, 4)),
-            0x7 => self.fr[n] = self.rd32(bus, at(rm, 4)),
+            0x7 if self.fmov_register(n) => {
+                self.cycles += u64::from(size / 4 - 1);
+                self.fmov_load(bus, n, at(rm, size));
+            }
             // MOVU.B, MOVU.W: zero extended
             0x8 => self.r[n] = u32::from(self.rd8(bus, at(rm, 1))),
             0x9 => self.r[n] = u32::from(self.rd16(bus, at(rm, 2))),

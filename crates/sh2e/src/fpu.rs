@@ -1,4 +1,5 @@
-//! The SH-2E floating-point unit (manual section 3 and table 2.18).
+//! The SH-2E floating-point unit (manual section 3 and table 2.18). The SH-2A has its own,
+//! [`crate::sh2a_fpu`].
 //!
 //! What the manual fixes, and this follows exactly:
 //! - single precision, **rounding toward zero only** (FPSCR.RM = 01, not writable);
@@ -40,12 +41,8 @@ const CAUSE_V: u32 = 1 << 16;
 pub const FPSCR_WRITABLE: u32 = CAUSE_V | CAUSE_Z | ENABLE_V | ENABLE_Z | FLAG_V | FLAG_Z;
 /// FPSCR bits fixed at 1: DN (bit 18) and RM = 01.
 pub const FPSCR_FIXED: u32 = 0x0004_0001;
-/// FPSCR.RM on the SH-2A: set rounds toward zero, clear to nearest.
-const RM_ZERO: u32 = 1;
 /// FPSCR bits a program can change on the SH-2A: QIS, SZ, PR, the cause, enable and flag
-/// fields, and RM. This core keeps QIS, SZ and PR but does nothing with them: it does not
-/// execute double precision or 64-bit FMOV. Nor does it detect overflow, underflow or
-/// inexact results.
+/// fields, and RM.
 const SH2A_FPSCR_WRITABLE: u32 = 0x005B_FFFF;
 /// FPSCR bits fixed at 1 on this SH-2A model: DN, denormals are zero.
 const SH2A_FPSCR_FIXED: u32 = 0x0004_0000;
@@ -139,16 +136,6 @@ impl Out {
 }
 
 impl Cpu {
-    fn sh2a_nearest(&self) -> bool {
-        self.architecture == Architecture::Sh2a && self.fpscr & RM_ZERO == 0
-    }
-    fn round_single(&self, value: f64) -> u32 {
-        if self.sh2a_nearest() {
-            flush((value as f32).to_bits())
-        } else {
-            rz32(value)
-        }
-    }
     fn load_fpscr(&mut self, value: u32) {
         self.fpscr = if self.architecture == Architecture::Sh2a {
             (value & SH2A_FPSCR_WRITABLE) | SH2A_FPSCR_FIXED
@@ -186,11 +173,7 @@ impl Cpu {
             _ => {}
         }
         let (s, err) = two_sum(val(a), val(b));
-        Out::ok(if self.sh2a_nearest() {
-            self.round_single(s)
-        } else {
-            rz_exact(s, err)
-        })
+        Out::ok(rz_exact(s, err))
     }
 
     /// FRn - FRm.
@@ -220,7 +203,7 @@ impl Cpu {
         if is_inf(a) || is_inf(b) {
             return Out::ok(sign | INF);
         }
-        Out::ok(self.round_single(val(a) * val(b)))
+        Out::ok(rz32(val(a) * val(b)))
     }
 
     /// FRn / FRm.
@@ -252,30 +235,12 @@ impl Cpu {
         // 2^-48 (relative) from every single: a - v*b, for a single v, is a non-zero
         // multiple of the smallest unit of a and v*b. Round-to-nearest in double moves it
         // by at most 2^-53, so it never lands on or crosses a single.
-        Out::ok(self.round_single(val(a) / val(b)))
+        Out::ok(rz32(val(a) / val(b)))
     }
 
     /// FR0 x FRm + FRn. Software manual 7.3.9 defines it as FMUL then FADD, each rounded
     /// toward zero, with the cause bits of both kept: not a fused multiply-add.
     fn fmac(&mut self, fr0: u32, frm: u32, frn: u32) -> Out {
-        // SH-2A manual REJ09B0051-0300 pp. 299-301: exact product,
-        // then add and a single rounding. Keep legacy SH-2E behavior below.
-        if self.architecture == Architecture::Sh2a
-            && [fr0, frm, frn].iter().all(|x| !is_nan(*x) && !is_inf(*x))
-        {
-            let (a, b, c) = (flush(fr0), flush(frm), flush(frn));
-            let value = if self.sh2a_nearest() {
-                flush(
-                    f32::from_bits(a)
-                        .mul_add(f32::from_bits(b), f32::from_bits(c))
-                        .to_bits(),
-                )
-            } else {
-                let (s, err) = two_sum(val(a) * val(b), val(c));
-                rz_exact(s, err)
-            };
-            return Out::ok(value);
-        }
         let p = self.fmul(frm, fr0);
         let s = self.fadd(frn, p.value);
         Out {
@@ -283,33 +248,6 @@ impl Cpu {
             invalid: p.invalid || s.invalid,
             div_zero: false,
         }
-    }
-
-    /// Square root of FRn, SH-2A only.
-    fn fsqrt(&mut self, frn: u32) -> Out {
-        if let Some(o) = self.nan_out(&[frn]) {
-            return o;
-        }
-        let a = flush(frn);
-        if a & !SIGN == 0 || a == INF {
-            return Out::ok(a);
-        }
-        if a & SIGN != 0 {
-            return Out::invalid(QNAN);
-        }
-        // Rounding the host's nearest double root is exact, as in `fdiv`: a - v*v, for a
-        // single v, is zero or far larger than the error of a double.
-        Out::ok(self.round_single(val(a).sqrt()))
-    }
-
-    /// Executes FSQRT FRn. Returns `true` if it signals an FPU exception.
-    pub(crate) fn step_fsqrt(&mut self, n: usize) -> bool {
-        let o = self.fsqrt(self.fr[n]);
-        if self.fpu_status(o.invalid, o.div_zero) {
-            return true;
-        }
-        self.fr[n] = o.value;
-        false
     }
 
     /// FCMP/EQ and FCMP/GT: (result for T, invalid).
@@ -421,7 +359,7 @@ impl Cpu {
                 self.fpul = v;
             }
             Op::Float => {
-                self.fr[n] = self.round_single(self.fpul as i32 as f64);
+                self.fr[n] = rz32(self.fpul as i32 as f64);
             }
             _ => {}
         }
@@ -650,28 +588,5 @@ mod tests {
             (true, false),
             "denormal equals zero"
         );
-    }
-}
-
-#[cfg(test)]
-mod sh2a_tests {
-    use super::*;
-    #[test]
-    fn rounding_mode_and_fused_mac() {
-        let mut cpu = Cpu::new();
-        cpu.architecture = Architecture::Sh2a;
-        cpu.load_fpscr(SH2A_FPSCR_FIXED);
-        assert_eq!(cpu.fpscr & RM_ZERO, 0);
-        assert_eq!(
-            cpu.fdiv(1f32.to_bits(), 3f32.to_bits()).value,
-            (1f32 / 3f32).to_bits()
-        );
-        let x = 1f32.to_bits() + 1;
-        assert_eq!(
-            cpu.fmac(x, x, (-(1.0 + 2f32.powi(-22))).to_bits()).value,
-            2f32.powi(-46).to_bits()
-        );
-        cpu.load_fpscr(SH2A_FPSCR_FIXED | RM_ZERO);
-        assert_eq!(cpu.fdiv(1f32.to_bits(), 3f32.to_bits()).value, 0x3eaaaaaa);
     }
 }
