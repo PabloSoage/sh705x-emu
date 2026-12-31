@@ -625,7 +625,10 @@ mod tests {
         live.send(Order::Breakpoints(vec![0x1000]));
         live.send(Order::Run(true));
         wait_for(&live, |s| s.stop.as_deref() == Some("Breakpoint"));
-        let t = wait_debug(&live, |t| t.starts_with("00001000\t"));
+        // Not the view after the first 30 steps, which was at the same address.
+        let t = wait_debug(&live, |t| {
+            t.starts_with("00001000\t") && !t.starts_with("00001000\t30\t")
+        });
         let head = t.split(debug::SECTION).next().unwrap();
         assert!(head.ends_with("\t00001000"), "breakpoints listed: {head}");
         // The memory window, from the reset vector.
